@@ -1,128 +1,103 @@
 \section{Related Work}\label{sec:related_work}
 
-\subsection{Physics-based motion imitation}
+\paragraph{Physics-based motion imitation.}
+DeepMimic showed that reference-guided reinforcement learning can produce
+simulated character skills~\cite{deepmimic}, and Perpetual Humanoid Control
+extended robust imitation to real-time simulated avatars~\cite{phc}. Both
+motivate learning a feedback controller rather than replaying a kinematic
+trajectory. PULSE learns a motion representation for humanoid control, OmniH2O,
+ExBody2, and GMT study large-scale control on robot
+platforms~\cite{pulse,omnih2o,exbody2,gmt}, and ASE learns reusable latent
+skills rather than exact clip tracking~\cite{ase}; their published scores do not
+measure our clip/body replay task. We build on ProtoMotions with Isaac Gym and
+PPO~\cite{protomotions,isaacgym,ppo}.
 
-DeepMimic demonstrated reference-guided reinforcement learning for simulated
-character skills~\cite{deepmimic}. Perpetual Humanoid Control developed robust
-humanoid imitation for real-time simulated avatars~\cite{phc}. These approaches
-motivate learning a feedback controller rather than directly replaying a
-kinematic trajectory. A parallel line adds adversarial style priors and
-reusable low-level skills on top of this feedback-control paradigm: AMP
-conditions style on an adversarial motion prior~\cite{amp}, ASE learns
-large-scale reusable adversarial skill embeddings~\cite{ase}, CALM adds
-directable conditional latent control~\cite{calm}, and MaskedMimic unifies
-control modalities through masked motion inpainting~\cite{maskedmimic}.
-Subsequent single-body trackers scaled this
-feedback-control approach in coverage and deployability: PULSE distills a
-low-dimensional, high-coverage motion representation for general humanoid
-control~\cite{pulse}; OmniH2O and ExBody2 target dexterous, deployable
-whole-body teleoperation and expressive control on physical
-humanoids~\cite{omnih2o,exbody2}; GMT uses a motion mixture-of-experts to
-track a broad motion distribution with one policy~\cite{gmt}. Each of these
-typically targets a fixed robot platform or morphology while scaling the
-motion distribution; we instead fix the tracking task and scale the body,
-holding 128 configurations under one
-policy. We implement our experiments in
-ProtoMotions~\cite{protomotions} with Isaac Gym~\cite{isaacgym}, using PPO
-optimization~\cite{ppo}. Our contribution is the multi-morphology data and
-control workflow and its evaluation, rather than a replacement for these
-simulation or learning frameworks.
+\paragraph{Body variation and retargeting.}
+Body-shape variation has been studied in physics-based control. Won and Lee
+learned a parametric controller over character height, weight, and
+proportions~\cite{won2019}, and ShapeVerse trains characters with varied SMPL
+shape parameters to imitate walking and jogging~\cite{shapeverse}. Policies that
+transfer across changes in agent \emph{topology}, such as limb count, use shared
+modular sub-policies~\cite{smp2020}, a different axis from the continuous
+variation studied here. Morphology conditioning is therefore established and
+not claimed as new; we examine one controller over a large set of paired motions
+and bodies, with shape identity maintained through generation, simulation, and
+evaluation. Kinematic retargeting and dynamic tracking meet different
+requirements. SMPL gives a common parameterized body~\cite{smpl}, SMPLSim builds
+simulation-ready assets from it~\cite{smplsim}, and physics-based retargeting of
+motion capture to realistic body shapes has been studied with spacetime
+optimization~\cite{alborno2018}. A shared skeleton makes poses comparable but
+does not make global positions or required actuation independent of shape, so
+matching a reference to its simulation asset is part of the task definition.
 
-\subsection{Morphology-conditioned control and retargeting}
+\paragraph{Motion data and shape-conditioned generation.}
+AMASS consolidates motion capture in a common body-model
+representation~\cite{amass}, and HumanML3D associates processed segments with
+natural-language descriptions~\cite{humanml3d}; we inherit these identities and
+descriptions rather than claim new capture or shape-specific annotation. HUMOS
+generates identity-conditioned motion with a cycle-consistent
+formulation~\cite{humos}, and we use its pretrained model to obtain
+shape-specific references, not as the controller. The sequences still need
+conversion to the simulator's skeleton and a feasibility check there, and our
+refinement is a deliberately limited kinematic post-process, not a new
+generative model or trajectory optimizer. The controller uses standard
+Transformer operations~\cite{attention}, and one ablation adapts the
+zero-initialized adaptive layer normalization (adaLN) conditioning of
+Diffusion Transformers~\cite{dit} to
+actor-only morphology modulation; it tests a conditioning mechanism, not
+diffusion-based action generation.
 
-Body-shape variation has already been studied in physics-based control:
-Won and Lee learned a parametric controller that accommodates variation in
-character height, weight, and proportions~\cite{won2019}. A separate line of
-work learns policies that transfer across changes in agent \emph{topology} --
-limb count and skeletal structure -- through shared modular
-sub-policies~\cite{smp2020}, a different axis from the continuous
-anthropometric variation studied here. More recent work continues both
-threads: AdaptNet adapts a physics-based controller across body-shape
-changes via policy adaptation~\cite{adaptnet}, while a line of
-morphology-conditioned reinforcement learning generalizes one policy across
-many (typically non-humanoid) robot morphologies using contextual
-modulation~\cite{modumorph}, hypernetwork distillation~\cite{hypermorph}, and
-shared modular recurrence~\cite{sharedmodular}. Morphology conditioning is
-therefore an established idea; our contribution is not the concept but a
-system that examines one controller over a large set of paired motions and
-bodies, with shape identity maintained throughout data generation,
-simulation, and evaluation.
+\paragraph{Comparison with related systems.}\label{sec:external_comparison}
+Table~\ref{tab:capabilities} lists the reported tracking results of PHC and
+ProtoMotions beside MorphMimic's. PHC, ASE, and ProtoMotions learn from motion
+collections but report results on a single body shape. PHC evaluates on the mean
+SMPL body, with optional shape-sampled training and no systematic unseen-body
+panel~\cite{phc}; ASE reports task returns on one sword-and-shield humanoid
+rather than tracking success~\cite{ase}; and ProtoMotions documents configurable
+characters and a fall-based success rate~\cite{protomotions}. Won and Lee
+establish parametric body control, with experiments that differ from our
+clip-by-body panels~\cite{won2019}; as neither they nor ASE report a comparable
+tracking success, both are left out of the table. PHC's success criterion matches ours (joint
+error above 0.5\,m at any point), but motions, clip lengths, bodies, and reference sources (captured versus generated) differ,
+so the rows are not a ranking; no external system has been rerun under our
+protocol, our quantitative design comparison is internal, and no performance
+advantage is claimed. MorphMimic's distinction is the combination of many
+motions and many body shapes under one controller, with references and assets
+paired per body and systematic inside- and outside-range replay.
 
-Table~\ref{tab:related_work_comparison} summarizes how this positions against
-the work discussed above. No shared benchmark or task spans these systems, so
-the comparison is qualitative rather than a head-to-head evaluation; to the
-best of our knowledge, none of them trains and evaluates one policy across a
-paired, multi-shape motion corpus at anywhere near this scale.
-
-\begin{table}[t]
-\centering
-\small
-\caption{Qualitative positioning against the physics-based imitation and
-morphology-conditioned control work discussed above. ``Body configs'' counts
-distinct trained body shapes evaluated under one policy, not motion coverage;
-entries reflect how each work is characterized in this section, not a full
-independent audit of those papers.}\label{tab:related_work_comparison}
-\begin{tabularx}{\linewidth}{@{}lYYY@{}}
+\begin{table}[!htb]
+\centering\small\setlength{\tabcolsep}{4pt}
+\caption{Reported tracking results of PHC, ProtoMotions, and MorphMimic.}\label{tab:capabilities}
+{\footnotesize
+\begin{tabularx}{\linewidth}{@{}p{0.165\linewidth}YrYYrr@{}}
 \toprule
-Method & Task focus & Morphology axis & Body configs \\
+System & Training set & Motions & Evaluated on & Bodies & \shortstack[r]{Succ.\\(\%)} & \shortstack[r]{$E_{\text{g-mpjpe}}$\\(mm)} \\
 \midrule
-DeepMimic~\cite{deepmimic} & Reference-guided skill imitation & None (single body) & 1 \\
-PHC~\cite{phc} & Real-time humanoid imitation & None (single body) & 1 \\
-PULSE~\cite{pulse} & Universal low-dimensional motion representation & None (single body) & 1 \\
-OmniH2O~\cite{omnih2o} & Whole-body teleoperation & None (single physical robot) & 1 \\
-ExBody2~\cite{exbody2} & Expressive whole-body control & None (single physical robot) & 1 \\
-GMT~\cite{gmt} & Broad motion tracking (mixture-of-experts) & None (single body) & 1 \\
-Won \& Lee~\cite{won2019} & Parametric body-shape control & Continuous (height, weight, proportions) & Parametric range; count not specified \\
-Shared modular policies~\cite{smp2020} & Cross-topology transfer & Topology (limb count/structure), not anthropometric shape & N/A -- topology axis \\
-AdaptNet~\cite{adaptnet} & Physics-based policy adaptation & Body-shape changes via adaptation, not joint multi-shape training & N/A -- adaptation, not shared training \\
-ModuMorph~\cite{modumorph} & Universal morphology control & Robot topology/limb configuration (non-humanoid) & Hundreds of UNIMAL morphologies \\
+PHC~\cite{phc} & AMASS & 11,313 & AMASS-Train & 1 (mean SMPL) & 98.9 & 37.5 \\
+ & & & AMASS-Test (140) & 1 (mean SMPL) & 96.4 & 47.4 \\
+ProtoMotions~3~\cite{protomotions} & AMASS & 40+\,h & AMASS (docs) & 1 per character & $\approx$99\textsuperscript{a} & --- \\
 \midrule
-This work & Multi-morphology motion imitation & Continuous anthropometric shape (SMPL $\boldsymbol{\beta}$), matched simulation assets & \textbf{128}, over 20,951 paired clips \\
+MorphMimic & HUMOS references from AMASS & 18,855 & Held-out test (1,048) & 128 (one per clip) & 99.14 & 67.6 \\
+ & & & Inside range (233) & 128 unseen & 97.28 & 98.8 \\
+ & & & Outside range (233) & 128 unseen & 97.15 & 95.1 \\
 \bottomrule
-\end{tabularx}
+\end{tabularx}}
+
+\smallskip
+\begin{minipage}{\linewidth}\footnotesize
+Succ.: joint error $\le0.5$\,m at every frame (PHC's criterion; Eq.~\eqref{eq:success}).
+$E_{\text{g-mpjpe}}$: global mean per-joint position error, for MorphMimic over all
+clips including failures. \textsuperscript{a}Fall-only criterion. ``---'': not reported.
+Both PHC and MorphMimic exclude object-interaction sequences.
+\end{minipage}
 \end{table}
 
-Kinematic retargeting and dynamic tracking address different requirements.
-SMPL provides a common parameterized body representation~\cite{smpl}, and
-SMPLSim constructs simulation-ready assets from these
-models~\cite{smplsim}. A shared skeleton makes poses comparable, but does not
-make global positions or required actuation independent of shape. Matching a
-reference to its intended simulation asset is consequently part of the task
-definition, not an optional evaluation convenience. Data-driven kinematic
-controllers such as Mode-Adaptive Neural Networks~\cite{modeadaptive} and
-DeepPhase~\cite{deepphase} achieve high-quality motion blending without
-physics simulation or shape conditioning, underscoring that kinematic motion
-quality and physically/shape-consistent actuation are separate problems.
-
-\subsection{Text-motion data, shape-conditioned generation, and refinement}
-
-AMASS consolidates motion capture in a common body-model
-representation~\cite{amass}. HumanML3D associates processed motion segments
-with natural-language descriptions~\cite{humanml3d}. Other text-motion
-resources take different design points: the KIT Motion-Language Dataset
-pairs shorter clips with structured annotations~\cite{kit}, BABEL instead
-attaches discrete per-segment action labels~\cite{babel}, and Motion-X scales
-to expressive whole-body capture with a larger and more diverse
-corpus~\cite{motionx}. Generative text-to-motion models built on such
-resources range from VAE-based approaches~\cite{temos} and tokenized
-sequence-to-sequence generation~\cite{tm2t} to diffusion
-models~\cite{mdm,motiondiffuse}; HUMOS instead conditions generation on body
-shape rather than text alone. We inherit HumanML3D's source identities and
-descriptions rather than claiming new motion capture or shape-specific
-language annotation.
-
-HUMOS generates identity-conditioned human motion using a cycle-consistent
-learning formulation~\cite{humos}. We use its pretrained model to obtain
-shape-specific references rather than as the physics controller or a
-text-conditioned policy. The resulting sequences still require conversion to
-the simulator's skeleton and coordinate conventions, and their dynamic
-feasibility must be assessed in that simulator; our refinement is a
-deliberately limited kinematic post-process, not a new generative model or a
-full trajectory optimizer.
-
-The controller uses standard Transformer operations~\cite{attention}, with
-learned slot and type embeddings identifying temporal positions and
-observation sources. An ablation also investigates actor-only morphology
-modulation with adaLN-Zero, adapting the zero-initialized conditioning design
-used in Diffusion Transformers~\cite{dit} as a conditioning mechanism rather
-than for diffusion-based action generation.
+\paragraph{Inherited functions and study additions.}
+ProtoMotions provides the simulation abstraction, PPO training, and
+motion-library and imitation infrastructure, HUMOS supplies the pretrained
+generator, and SMPL and SMPLSim supply the body parameterization and assets. We
+add the paired corpus assembly and identity checks, the reference processing and
+fidelity audit, the evaluated slot/type controller configuration, streamed clip
+residency, and exposure-separated evaluation. These are system and empirical
+contributions built on existing methods, not claims to invent attention, PPO,
+body models, or motion imitation.
