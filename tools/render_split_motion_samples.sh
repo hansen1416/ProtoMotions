@@ -8,7 +8,7 @@ set -euo pipefail
 script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 repo_root="$(cd "${script_dir}/.." && pwd)"
 viz_root="${1:-/workspace/motion_viz}"
-remote_root="r2:proto-data/hhi_stage2_per_clip_refined"
+remote_root="gdrive:r2-proto-data/hhi_stage2_per_clip_refined"
 
 train_clip_ids=(000000 006748 013471 M006604 M014614)
 validation_clip_ids=(000022 006589 013534 M006574 M014615)

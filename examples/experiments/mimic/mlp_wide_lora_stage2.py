@@ -60,7 +60,7 @@ base_agent/config.py's allow_partial_checkpoint_load).
         --experiment-path examples/experiments/mimic/mlp_wide_lora_stage2.py \\
         --experiment-name hhi_wide_residual_stage2_shapeonly \\
         --checkpoint results/hhi_wide_20946_neutral/last_morph_reset.ckpt \\
-        --r2-motion-source r2:proto-data/hhi_stage2/ \\
+        --r2-motion-source gdrive:r2-proto-data/hhi_stage2/ \\
         --motion-cache-dir /workspace/motion_cache \\
         --epochs-per-shard 64 \\
         --num-envs 6144 --batch-size 24576 --ngpu 6
@@ -102,7 +102,7 @@ def additional_experiment_arguments(parser: argparse.ArgumentParser):
         default=None,
         help=(
             "rclone remote directory of per-shard Stage 2 motion files "
-            "(e.g. r2:proto-data/hhi_stage2/). When set, streams shards shard-by-shard "
+            "(e.g. gdrive:r2-proto-data/hhi_stage2/). When set, streams shards shard-by-shard "
             "instead of using --motion-file."
         ),
     )

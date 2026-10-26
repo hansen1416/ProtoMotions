@@ -51,7 +51,7 @@ in that checkpoint.
         --experiment-path examples/experiments/mimic/mlp_wide_fusion_stage2.py \\
         --experiment-name hhi_wide_fusion_stage2 \\
         --checkpoint results/hhi_wide_20946_neutral/last_morph_reset.ckpt \\
-        --r2-motion-source r2:proto-data/hhi_stage2/ \\
+        --r2-motion-source gdrive:r2-proto-data/hhi_stage2/ \\
         --motion-cache-dir /workspace/motion_cache \\
         --epochs-per-shard 64 \\
         --num-envs 6144 --batch-size 24576 --ngpu 6
@@ -103,7 +103,7 @@ def additional_experiment_arguments(parser: argparse.ArgumentParser):
         default=None,
         help=(
             "rclone remote directory of per-clip Stage 2 motion files + clip_manifest.jsonl "
-            "(e.g. r2:proto-data/hhi_stage2_per_clip/). When set, uses the persistent global "
+            "(e.g. gdrive:r2-proto-data/hhi_stage2_per_clip/). When set, uses the persistent global "
             "clip-priority pool instead of --r2-motion-source/--motion-file."
         ),
     )
@@ -158,7 +158,7 @@ def additional_experiment_arguments(parser: argparse.ArgumentParser):
         default=None,
         help=(
             "rclone remote directory of per-shard Stage 2 motion files "
-            "(e.g. r2:proto-data/hhi_stage2/). When set (and --global-clip-pool-source is not), "
+            "(e.g. gdrive:r2-proto-data/hhi_stage2/). When set (and --global-clip-pool-source is not), "
             "streams shards shard-by-shard instead of using --motion-file. Superseded by "
             "--global-clip-pool-source for new runs -- kept for in-flight runs/resumes."
         ),

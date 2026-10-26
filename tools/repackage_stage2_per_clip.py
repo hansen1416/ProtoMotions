@@ -40,16 +40,16 @@ Resume: re-run the same command -- shards already processed are recorded in
 Test on a couple shards before running the full 328:
 
     python tools/repackage_stage2_per_clip.py \\
-        --r2-source r2:proto-data/hhi_stage2/ \\
-        --r2-dest r2:proto-data/hhi_stage2_per_clip/ \\
+        --r2-source gdrive:r2-proto-data/hhi_stage2/ \\
+        --r2-dest gdrive:r2-proto-data/hhi_stage2_per_clip/ \\
         --workspace /workspace/repackage_prep \\
         --limit-shards 2
 
 Full run (same command, no --limit-shards):
 
     python tools/repackage_stage2_per_clip.py \\
-        --r2-source r2:proto-data/hhi_stage2/ \\
-        --r2-dest r2:proto-data/hhi_stage2_per_clip/ \\
+        --r2-source gdrive:r2-proto-data/hhi_stage2/ \\
+        --r2-dest gdrive:r2-proto-data/hhi_stage2_per_clip/ \\
         --workspace /workspace/repackage_prep
 """
 
@@ -188,8 +188,8 @@ def main() -> None:
         description="Split Stage 2 R2 shards into per-clip files (global clip-priority sampling prep).",
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
-    parser.add_argument("--r2-source", required=True, help="e.g. r2:proto-data/hhi_stage2/")
-    parser.add_argument("--r2-dest", required=True, help="e.g. r2:proto-data/hhi_stage2_per_clip/")
+    parser.add_argument("--r2-source", required=True, help="e.g. gdrive:r2-proto-data/hhi_stage2/")
+    parser.add_argument("--r2-dest", required=True, help="e.g. gdrive:r2-proto-data/hhi_stage2_per_clip/")
     parser.add_argument("--workspace", required=True, type=Path, help="Local scratch directory.")
     parser.add_argument(
         "--limit-shards", type=int, default=None,

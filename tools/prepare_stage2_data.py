@@ -55,7 +55,7 @@ Resume: re-run the same command — completed batches are recorded in
       --workspace /workspace/stage2_prep \\
       --proto-root /workspace/ProtoMotions \\
       --asset-root /workspace/ProtoMotions/protomotions/data/assets/mjcf/smpl_mor \\
-      --r2-dest r2:proto-data/20946_humos_offset \\
+      --r2-dest gdrive:r2-proto-data/20946_humos_offset \\
       --batch-clips 4096 \\
       --isaacgym-env isaacgym
 """
@@ -153,7 +153,7 @@ def main() -> None:
     )
     out_group.add_argument(
         "--r2-dest", type=str,
-        help="rclone R2 destination, e.g. r2:proto-data/20946_humos_offset (remote mode).",
+        help="rclone R2 destination, e.g. gdrive:r2-proto-data/20946_humos_offset (remote mode).",
     )
 
     # Source options

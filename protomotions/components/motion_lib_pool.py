@@ -45,7 +45,7 @@ class StreamingMotionLibConfig(MotionLibConfig):
 
     _target_: str = "protomotions.components.motion_lib_pool.MotionLibPool"
     r2_source: str = field(
-        default="r2:proto-data/hhi_stage2/",
+        default="gdrive:r2-proto-data/hhi_stage2/",
         metadata={"help": "rclone remote directory of per-shard .pt motion files."},
     )
     local_cache_dir: str = field(

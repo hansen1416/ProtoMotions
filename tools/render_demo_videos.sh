@@ -10,7 +10,7 @@
 #   - the 150-clip refined motion file, rebuilt directly on the pod via:
 #       python tools/build_small_multishape_subset.py \
 #         --num-clips 150 --output data_cache/small150_128shape_refined.pt
-#     (reads from r2:proto-data/hhi_stage2_per_clip_refined/ -- the raw/unrefined R2 copy
+#     (reads from gdrive:r2-proto-data/hhi_stage2_per_clip_refined/ -- the raw/unrefined R2 copy
 #     was deleted during the September cleanup, so this is the only way to get it now)
 #
 # CHECKPOINT/MOTION_FILE default to the paths above but can be overridden without editing

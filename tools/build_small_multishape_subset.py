@@ -15,7 +15,7 @@
 """
 Build a single static, multi-shape motion file out of a small, difficulty-stratified subset of
 the Stage 2 per-clip R2 dataset (~20,951 clips x 128 shapes). Reads from the refined per-clip
-dataset (r2:proto-data/hhi_stage2_per_clip_refined/) by default -- the raw/unrefined copy
+dataset (gdrive:r2-proto-data/hhi_stage2_per_clip_refined/) by default -- the raw/unrefined copy
 (hhi_stage2_per_clip/) was deleted from R2 during the September 2026 storage cleanup, since it
 wasn't the source the actual reported full-scale checkpoint trained on (that used the refined
 data). Pass --r2-source to point at a different prefix if you ever regenerate a raw copy.
@@ -167,7 +167,7 @@ def main():
         help="If given, use this fixed clip_id list instead of difficulty-stratified sampling "
         "(--num-clips/--difficulty-file are ignored). One clip_id per line.",
     )
-    parser.add_argument("--r2-source", default="r2:proto-data/hhi_stage2_per_clip_refined/")
+    parser.add_argument("--r2-source", default="gdrive:r2-proto-data/hhi_stage2_per_clip_refined/")
     parser.add_argument("--manifest-name", default="clip_manifest.jsonl")
     parser.add_argument("--cache-dir", default="/workspace/motion_cache/small_subset_raw")
     parser.add_argument("--output", required=True)

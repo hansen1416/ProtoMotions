@@ -81,7 +81,7 @@ class GlobalClipPoolConfig(MotionLibConfig):
 
     _target_: str = "protomotions.components.global_clip_pool.GlobalClipPool"
     r2_source: str = field(
-        default="r2:proto-data/hhi_stage2_per_clip/",
+        default="gdrive:r2-proto-data/hhi_stage2_per_clip/",
         metadata={"help": "rclone remote directory of per-clip .pt motion files + manifest."},
     )
     manifest_name: str = field(

@@ -20,8 +20,8 @@ the job completes. Do not train from the refined prefix until the script reports
 Full run (CPU-only refinement, safe under nohup):
 
     nohup python3 -u tools/refine_humos_r2_per_clip.py \\
-        --source r2:proto-data/hhi_stage2_per_clip/ \\
-        --destination r2:proto-data/hhi_stage2_per_clip_refined/ \\
+        --source gdrive:r2-proto-data/hhi_stage2_per_clip/ \\
+        --destination gdrive:r2-proto-data/hhi_stage2_per_clip_refined/ \\
         --workspace /workspace/hhi_stage2_refinement \\
         --workers 4 --threads-per-worker 2 \\
         > /tmp/refine_hhi_stage2_per_clip.log 2>&1 &
@@ -29,8 +29,8 @@ Full run (CPU-only refinement, safe under nohup):
 Small end-to-end pilot (uploads the first two clips and can be resumed later):
 
     python3 -u tools/refine_humos_r2_per_clip.py \\
-        --source r2:proto-data/hhi_stage2_per_clip/ \\
-        --destination r2:proto-data/hhi_stage2_per_clip_refined/ \\
+        --source gdrive:r2-proto-data/hhi_stage2_per_clip/ \\
+        --destination gdrive:r2-proto-data/hhi_stage2_per_clip_refined/ \\
         --workspace /workspace/hhi_stage2_refinement \\
         --limit-clips 2 --report
 
@@ -59,8 +59,8 @@ from pathlib import Path
 from typing import Any
 
 
-DEFAULT_SOURCE = "r2:proto-data/hhi_stage2_per_clip/"
-DEFAULT_DESTINATION = "r2:proto-data/hhi_stage2_per_clip_refined/"
+DEFAULT_SOURCE = "gdrive:r2-proto-data/hhi_stage2_per_clip/"
+DEFAULT_DESTINATION = "gdrive:r2-proto-data/hhi_stage2_per_clip_refined/"
 DEFAULT_WORKSPACE = Path("/workspace/hhi_stage2_refinement")
 MANIFEST_NAME = "clip_manifest.jsonl"
 COMPLETION_MARKER = "refinement_complete.json"

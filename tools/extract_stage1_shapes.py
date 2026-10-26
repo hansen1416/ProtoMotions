@@ -42,8 +42,8 @@ the ~335-shard sequential loop turns out to be too slow in practice.
 
 Usage:
     python tools/extract_stage1_shapes.py \\
-        --r2-source r2:proto-data/hhi_stage2/ \\
-        --r2-dest r2:proto-data/hhi_stage1/ \\
+        --r2-source gdrive:r2-proto-data/hhi_stage2/ \\
+        --r2-dest gdrive:r2-proto-data/hhi_stage1/ \\
         --workspace /workspace/stage1_prep \\
         --asset-ids male_71fbbe41 female_71fbbe41
 """
@@ -165,9 +165,9 @@ def main() -> None:
     parser = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter,
     )
-    parser.add_argument("--r2-source", default="r2:proto-data/hhi_stage2/",
+    parser.add_argument("--r2-source", default="gdrive:r2-proto-data/hhi_stage2/",
                          help="R2 path to the full 20,946x128 Stage 2 shards.")
-    parser.add_argument("--r2-dest", default="r2:proto-data/hhi_stage1/",
+    parser.add_argument("--r2-dest", default="gdrive:r2-proto-data/hhi_stage1/",
                          help="R2 path to write filtered shards to.")
     parser.add_argument("--workspace", required=True, type=Path,
                          help="Local scratch dir. One shard resident at a time (~3.4 GB).")

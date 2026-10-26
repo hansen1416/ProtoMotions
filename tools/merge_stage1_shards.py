@@ -14,7 +14,7 @@
 # limitations under the License.
 """Merge the many `hhi_stage1` batch shards into N (default 6) balanced motion files.
 
-Source data: r2:proto-data/hhi_stage1/batch_{BBBB}_{SSSS}_offset.pt (328 shards,
+Source data: gdrive:r2-proto-data/hhi_stage1/batch_{BBBB}_{SSSS}_offset.pt (328 shards,
 41,902 motions = 20,951 clips x 2 shapes [male_71fbbe41, female_71fbbe41]).
 41,902 is not evenly divisible by 6 (remainder 4; each shape has remainder 5), so
 this script drops the surplus per shape from the front (the easiest clips, since

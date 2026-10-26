@@ -71,7 +71,7 @@ Full-scale launch with `hl2g9b0m`'s pool/env sizing and the versioned global spl
     --robot-name smpl_mor --simulator isaacgym \\
     --experiment-path examples/experiments/mimic/mlp_wide_stage2_discover_attention.py \\
     --experiment-name hhi_wide_stage2_discover_attention \\
-    --global-clip-pool-source r2:proto-data/hhi_stage2_per_clip/ \\
+    --global-clip-pool-source gdrive:r2-proto-data/hhi_stage2_per_clip/ \\
     --global-clip-pool-cache-dir /workspace/motion_cache \\
     --global-clip-pool-size 256 --global-clip-pool-rebuild-every 256 \\
     --global-clip-pool-weight-floor 0.05 \\
@@ -127,7 +127,7 @@ def additional_experiment_arguments(parser: argparse.ArgumentParser):
         default=None,
         help=(
             "rclone remote directory of per-clip Stage 2 motion files and versioned split "
-            "artifacts (e.g. r2:proto-data/hhi_stage2_per_clip_refined/)."
+            "artifacts (e.g. gdrive:r2-proto-data/hhi_stage2_per_clip_refined/)."
         ),
     )
     parser.add_argument(

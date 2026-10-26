@@ -15,7 +15,7 @@ Full-scale launch:
     --robot-name smpl_mor --simulator isaacgym \
     --experiment-path examples/experiments/mimic/mlp_wide_stage2_discover_attention_slot_type.py \
     --experiment-name hhi_wide_stage2_discover_attention_slot_type \
-    --global-clip-pool-source r2:proto-data/hhi_stage2_per_clip_refined/ \
+    --global-clip-pool-source gdrive:r2-proto-data/hhi_stage2_per_clip_refined/ \
     --global-clip-pool-cache-dir /workspace/motion_cache \
     --global-clip-pool-size 256 --global-clip-pool-rebuild-every 256 \
     --global-clip-pool-weight-floor 0.05 \

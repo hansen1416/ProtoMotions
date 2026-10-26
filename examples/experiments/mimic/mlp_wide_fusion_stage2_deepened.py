@@ -67,7 +67,7 @@ initialized, which defeats the whole point):
         --experiment-path examples/experiments/mimic/mlp_wide_fusion_stage2_deepened.py \\
         --experiment-name hhi_wide_fusion_stage2_deepened1 \\
         --checkpoint results/hhi_wide_fusion_stage2_unfrozen/last_deepened1.ckpt \\
-        --global-clip-pool-source r2:proto-data/hhi_stage2_per_clip/ \\
+        --global-clip-pool-source gdrive:r2-proto-data/hhi_stage2_per_clip/ \\
         --global-clip-pool-cache-dir /workspace/motion_cache \\
         --num-envs 6144 --batch-size 24576 --ngpu 6
 

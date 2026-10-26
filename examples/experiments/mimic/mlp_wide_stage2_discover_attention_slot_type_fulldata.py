@@ -28,7 +28,7 @@ run):
     --experiment-path examples/experiments/mimic/mlp_wide_stage2_discover_attention_slot_type_fulldata.py \
     --experiment-name hhi_wide_stage2_discover_attention_slot_type_fulldata \
     --checkpoint results/hhi_wide_stage2_discover_attention_slot_type_refined/last.ckpt \
-    --global-clip-pool-source r2:proto-data/hhi_stage2_per_clip_refined/ \
+    --global-clip-pool-source gdrive:r2-proto-data/hhi_stage2_per_clip_refined/ \
     --global-clip-pool-cache-dir /workspace/motion_cache \
     --global-clip-pool-size 256 --global-clip-pool-rebuild-every 256 \
     --global-clip-pool-weight-floor 0.05 \
@@ -43,7 +43,7 @@ Before launching: upload the merged manifest alongside the existing split
 artifacts (same R2 prefix, so no new --global-clip-pool-source needed):
 
     rclone copy data/splits/hhi_stage2_v1/full_manifest.jsonl \
-        r2:proto-data/hhi_stage2_per_clip_refined/splits/hhi_stage2_v1/
+        gdrive:r2-proto-data/hhi_stage2_per_clip_refined/splits/hhi_stage2_v1/
 
 --training-max-steps has no principled value yet -- pick something like
 2000-5000 PPO update steps (versus tens of thousands for the original

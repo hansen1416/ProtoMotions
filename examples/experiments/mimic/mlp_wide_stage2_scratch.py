@@ -62,7 +62,7 @@ Full design/discussion: this session, will be written up in note/README.note.md.
         --robot-name smpl_mor --simulator isaacgym \\
         --experiment-path examples/experiments/mimic/mlp_wide_stage2_scratch.py \\
         --experiment-name hhi_wide_stage2_scratch \\
-        --global-clip-pool-source r2:proto-data/hhi_stage2_per_clip/ \\
+        --global-clip-pool-source gdrive:r2-proto-data/hhi_stage2_per_clip/ \\
         --global-clip-pool-cache-dir /workspace/motion_cache \\
         --global-clip-pool-size 256 \\
         --global-clip-pool-rebuild-every 256 \\
@@ -114,7 +114,7 @@ def additional_experiment_arguments(parser: argparse.ArgumentParser):
         default=None,
         help=(
             "rclone remote directory of per-clip Stage 2 motion files + clip_manifest.jsonl "
-            "(e.g. r2:proto-data/hhi_stage2_per_clip/)."
+            "(e.g. gdrive:r2-proto-data/hhi_stage2_per_clip/)."
         ),
     )
     parser.add_argument(
