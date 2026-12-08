@@ -23,7 +23,16 @@ Differences from that script:
 - root state, global body rotations/velocities, local joint rotations, binary
   contact flags, reference state at each sample time, the commanded reset state;
 - positions stored in the clip's own frame (spawn offset removed, offset saved);
-- per-rollout success at 0.5/0.3/0.2/0.1 m and a jerk ratio vs the reference.
+- per-rollout success at 0.5/0.3/0.2/0.1 m and jerk vs the reference.
+
+Schema 2 (after the stage-1 check of 2026-12-05):
+- joint torques are estimated from the PD law (pd_torque_Nm): the Isaac Gym
+  DOF force sensor did not track the built-in PD drive in the stage-1 run;
+- jerk is measured on joint rotations and body positions, not on DOF
+  coordinates, which are exponential maps and can jump by 2*pi;
+- contacts are split into ground contact (in contact and the body's collision
+  geometry within GROUND_CONTACT_MARGIN_M of the terrain) and self-contact
+  (self_collisions is on); the summed contact force is the ground reaction.
 
 Isaac Gym applies reset states only at the next simulate(), so the state read
 right after env.reset() is stale. Recorded frames therefore start at t = dt;
@@ -80,15 +89,6 @@ def parser():
     return p
 
 
-def jerk_ratio(rec_dof, ref_dof):
-    """Mean |third difference| of recorded DOF positions over that of the reference.
-
-    rec_dof, ref_dof: [N, T, D] at the same sample times. Returns [N].
-    """
-    d3 = lambda x: x[:, 3:] - 3 * x[:, 2:-1] + 3 * x[:, 1:-2] - x[:, :-3]
-    return d3(rec_dof).abs().mean(dim=(1, 2)) / d3(ref_dof).abs().mean(dim=(1, 2)).clamp(min=1e-12)
-
-
 def main():
     args = parser().parse_args()
     rates = sorted({int(r) for r in args.rates.split(",")})
@@ -119,6 +119,7 @@ def main():
     from protomotions.utils.inference_utils import apply_backward_compatibility_fixes
     from protomotions.simulator.base_simulator.utils import convert_friction_for_simulator
     from protomotions.envs.obs.humanoid import dof_to_local
+    import physics_dataset_utils as U
 
     Fabric.seed_everything(args.seed)
     configs = torch.load(config_path, map_location="cpu", weights_only=False)
@@ -208,6 +209,9 @@ def main():
         raise ValueError("Variants differ in length; per-variant masking not implemented yet.")
     hinge = robot.kinematic_info.hinge_axes_map
     sub_dt = env.dt / decimation
+    body_names = list(robot.kinematic_info.body_names)
+    geom_pts, geom_rad = U.load_body_geoms([asset_dir / (a + "_smpl.xml") for a in asset_ids], body_names)
+    geom_pts, geom_rad = geom_pts.to(dev), geom_rad.to(dev)
 
     # ---- hooks -------------------------------------------------------------
     submitted = {}
@@ -260,9 +264,10 @@ def main():
         put("dof_pos_rad", st.dof_pos)
         put("dof_vel_rad_s", st.dof_vel)
         put("local_rot_xyzw", dof_to_local(st.dof_pos, hinge, True))
-        put("dof_force_Nm", st.dof_forces)
         put("contact_force_N", sim.get_bodies_contact_buf().rigid_body_contact_forces)
-        put("contact_flag", st.rigid_body_contacts.bool())
+        # Lowest point of each body's collision geometry relative to the terrain under it.
+        low = U.lowest_geom_points(st.rigid_body_pos, st.rigid_body_rot, geom_pts, geom_rad)
+        put("ground_clearance_m", low[..., 2] - env.terrain.get_ground_heights(low[..., :2]))
         put("pd_target_rad", submitted["last"])
         put("ref_body_pos_m", ref.rigid_body_pos)
         put("ref_dof_pos_rad", ref.dof_pos)
@@ -323,6 +328,14 @@ def main():
     for k, v in F.items():
         if v.is_floating_point() and not torch.isfinite(v).all():
             raise RuntimeError("Nonfinite values in " + k)
+    F["pd_torque_Nm"], F["torque_saturated"] = U.pd_torque(
+        F["pd_target_rad"], F["dof_pos_rad"], F["dof_vel_rad_s"],
+        props["stiffness"][:, None], props["damping"][:, None], props["effort"][:, None])
+    F.update(U.split_contacts(F["contact_force_N"], F["ground_clearance_m"]))
+    nb = len(body_names)
+    ref_local_rot = U.exp_map_to_quat(F["ref_dof_pos_rad"].reshape(F["ref_dof_pos_rad"].shape[:2] + (-1, 3)))
+    if ref_local_rot.shape[2] != nb - 1:
+        raise RuntimeError("Expected one 3-DOF joint per non-root body.")
     # 30 Hz frames are the last substep of each control step; check they match env.step's view.
     err30 = F["body_pos_error_m"][:, decimation - 1::decimation]
     if not torch.allclose(err30, C["ctx_body_pos_error_m"], atol=1e-4):
@@ -344,7 +357,8 @@ def main():
         e = F["body_pos_error_m"][:, idx].mean(-1)  # [N, T] mean over bodies
         # Success is judged at 30 Hz, like the evaluator; 60 Hz max reported alongside.
         e30 = F["body_pos_error_m"][:, decimation - 1::decimation].mean(-1)
-        jr = jerk_ratio(F["dof_pos_rad"][:, idx], F["ref_dof_pos_rad"][:, idx])
+        jerk = U.jerk_stats(F["local_rot_xyzw"][:, idx], ref_local_rot[:, idx],
+                            F["body_pos_m"][:, idx], F["ref_body_pos_m"][:, idx], 1.0 / rate)
         rows = []
         for i, a in enumerate(asset_ids):
             over = (e30[i] > 0.5).nonzero()
@@ -356,15 +370,18 @@ def main():
                 max_error_60hz_m=float(F["body_pos_error_m"][i].mean(-1).max()),
                 first_step_over_0p5m=int(over[0]) + 1 if len(over) else None,
                 terminated_any=bool(C["terminated_flag"][i].any()), done_any=bool(C["done_flag"][i].any()),
-                jerk_ratio=float(jr[i]), mass_kg=float(masses[i].sum()), seed=args.seed,
+                mass_kg=float(masses[i].sum()), seed=args.seed,
+                torque_saturated_frac=float(F["torque_saturated"][i, idx].float().mean()),
+                ground_contact_frac=float(F["ground_contact_flag"][i, idx].any(-1).float().mean()),
             )
+            row.update({k: float(v[i]) for k, v in jerk.items()})
             for th in THRESHOLDS:
                 row["success_%sm" % str(th).replace(".", "p")] = bool(e30[i].max() <= th)
             rows.append(row)
         rows_by_rate[rate] = rows
 
     meta = dict(
-        schema_version=1, clip_id=clip_id, num_variants=len(asset_ids), asset_ids=asset_ids,
+        schema_version=2, ground_contact_margin_m=U.GROUND_CONTACT_MARGIN_M, clip_id=clip_id, num_variants=len(asset_ids), asset_ids=asset_ids,
         checkpoint=str(checkpoint), checkpoint_sha256=ckpt_sha, checkpoint_epoch=int(agent.current_epoch),
         config_sha256=sha256(config_path), motion_file=motion_path.name, motion_sha256=sha256(motion_path),
         asset_info_sha256=sha256(asset_info_path), recorder_sha256=rec_sha,
@@ -380,8 +397,13 @@ def main():
             "local_rot_xyzw: 23 articulated joints (body_names[1:]), from dof_pos via dof_to_local.",
             "Frames start at t = 1/rate; the commanded reset state (t = 0) is initial_*.",
             "Velocities are world-frame, from PhysX.",
-            "dof_force_Nm is the DOF force sensor: total generalized joint force.",
-            "contact_flag = |net contact force| > 0.01 N per body (get_binary_body_contacts).",
+            "dof_pos_rad: each joint's 3 DOFs are an exponential map; theta and theta - 2*pi give the same rotation, so use local_rot_xyzw for anything rotational.",
+            "pd_torque_Nm: PD-law estimate kp * rot_error(dof_pos -> pd_target) - kd * dof_vel, clipped to effort_limit_Nm (torque_saturated where clipped). The DOF force sensor is not saved: in the stage-1 run it read about 0.2 Nm and did not track the PD drive.",
+            "contact_force_N: PhysX net contact force per body, ground plus self-collision.",
+            "ground_clearance_m: lowest point of the body's collision geom minus terrain height under it (negative = penetration).",
+            "ground_contact_flag = |contact force| > 0.01 N and ground_clearance_m < ground_contact_margin_m; self_contact_flag = in contact otherwise.",
+            "ground_reaction_force_N: contact_force_N summed over bodies (self-collision pairs cancel). PhysX reports the last substep, so it is noisy frame to frame.",
+            "Jerk (rollouts.jsonl): mean norm of the angular jerk of local_rot_xyzw (rad/s^3) and linear jerk of body_pos_m (m/s^3) at the file's rate, recorded and reference, and their ratios.",
             "pd_target_rad is the target submitted to PhysX; constant within a control step.",
             "raw_action / processed_action / done / terminated are per control step (30 Hz).",
             "Success uses the 30 Hz mean-over-bodies position error, as the evaluator does.",
