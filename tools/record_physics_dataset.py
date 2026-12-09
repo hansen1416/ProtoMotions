@@ -12,41 +12,47 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Record one corpus clip on all its body variants with the frozen MorphMimic policy.
+"""Record corpus clips on all their body variants with the frozen MorphMimic policy.
 
-Built from tools/record_morphology_physics.py for the MorphGen physics dataset.
-Differences from that script:
+Library + CLI. `PhysicsRecorder` builds the Isaac Gym env and loads the policy
+once, then records any number of clips by swapping the motion library in place
+(MotionLib.load_from_file + motion_manager.on_motion_lib_reloaded, the same
+mechanism evaluate_test_split.py uses). Every clip must have the same body set.
+tools/run_physics_dataset.py drives it over the corpus; the CLI below records
+one or more local clip files.
+
+Built from tools/record_morphology_physics.py:
 - every variant in the clip file (all 128 bodies), full clip length, no step cap;
-- state captured after every PhysX substep (60 Hz); the 30 Hz output is every
-  second substep, which is exactly the state env.step() returns, so one rollout
-  yields both rates with identical values on shared frames;
-- root state, global body rotations/velocities, local joint rotations, binary
-  contact flags, reference state at each sample time, the commanded reset state;
-- positions stored in the clip's own frame (spawn offset removed, offset saved);
-- per-rollout success at 0.5/0.3/0.2/0.1 m and jerk vs the reference.
+- state captured after every PhysX substep (60 Hz). The 30 Hz control-step
+  states are every second frame (checked against env.step each rollout);
+- positions stored in the clip's own frame (spawn offset removed, offset saved).
 
-Schema 2 (after the stage-1 check of 2026-12-05):
-- joint torques are estimated from the PD law (pd_torque_Nm): the Isaac Gym
-  DOF force sensor did not track the built-in PD drive in the stage-1 run;
-- jerk is measured on joint rotations and body positions, not on DOF
-  coordinates, which are exponential maps and can jump by 2*pi;
-- contacts are split into ground contact (in contact and the body's collision
-  geometry within GROUND_CONTACT_MARGIN_M of the terrain) and self-contact
-  (self_collisions is on); the summed contact force is the ground reaction.
+Schema history:
+- 2 (2026-12-08): PD-law torque instead of the DOF force sensor (which did not
+  track the built-in PD drive), jerk on rotations/positions instead of DOF
+  coordinates (exponential maps can jump by 2*pi), ground vs self contact.
+- 3 (2026-12-09): slim clip files at 60 Hz only, successes and failures in one
+  file with a success mask; derived quantities and per-variant physics
+  summaries are computed in tools/physics_dataset_io.finalize_clip before
+  slimming. `--full` keeps every field (schema 103).
 
 Isaac Gym applies reset states only at the next simulate(), so the state read
 right after env.reset() is stale. Recorded frames therefore start at t = dt;
 the commanded reset state is stored separately as initial_*.
+
+Status: the refactor (persistent env, motion-lib swap, finalize_clip) has been
+checked on CPU only, through the shared finalize/validate path; run it on one
+clip in Isaac Gym and compare with the stage-1 numbers before the pilot.
 """
 import argparse
 import hashlib
-import json
 import math
 import subprocess
+import sys
 import time
 from pathlib import Path
 
-THRESHOLDS = (0.5, 0.3, 0.2, 0.1)
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 
 def sha256(path):
@@ -77,13 +83,332 @@ def load_splits(split_dir):
     return split_of
 
 
+class PhysicsRecorder:
+    """Isaac Gym env + frozen policy, built once; `record()` runs one clip."""
+
+    def __init__(self, checkpoint, first_motion_file, seed=42, split_dir=None, max_shapes=0):
+        t_start = time.time()
+        checkpoint = Path(checkpoint).resolve()
+        first_motion_file = Path(first_motion_file).resolve()
+        config_path = checkpoint.parent / "resolved_configs_inference.pt"
+        for path in (checkpoint, first_motion_file, config_path):
+            if not path.is_file():
+                raise FileNotFoundError(path)
+
+        from protomotions.utils.simulator_imports import import_simulator_before_torch
+        import_simulator_before_torch("isaacgym")
+        import torch
+        import yaml
+        from lightning.fabric import Fabric
+        from protomotions.components.motion_lib import MotionLibConfig
+        from protomotions.robot_configs.base import ControlType
+        from protomotions.utils.component_builder import build_all_components
+        from protomotions.utils.hydra_replacement import get_class
+        from protomotions.utils.inference_utils import apply_backward_compatibility_fixes
+        from protomotions.simulator.base_simulator.utils import convert_friction_for_simulator
+        from protomotions.envs.obs.humanoid import dof_to_local
+        import physics_dataset_utils as U
+
+        self.torch, self.U, self.dof_to_local = torch, U, dof_to_local
+        self.seed = seed
+        Fabric.seed_everything(seed)
+        configs = torch.load(config_path, map_location="cpu", weights_only=False)
+        robot, sim_config, env_config = configs["robot"], configs["simulator"], configs["env"]
+        if "isaacgym" not in sim_config._target_:
+            raise ValueError("Requires an Isaac Gym checkpoint.")
+        apply_backward_compatibility_fixes(robot, sim_config, env_config)
+        if robot.reset_noise is not None or getattr(sim_config, "domain_randomization", None) is not None:
+            raise ValueError("Reset noise / domain randomization must be off for recording.")
+        self.env_config = env_config
+
+        asset_dir = Path(robot.asset.asset_root) / robot.asset.asset_folder_name
+        self.asset_info_path = Path(robot.asset.asset_root) / robot.asset.asset_info_file
+        self.asset_info = {row["asset_id"]: row for row in yaml.safe_load(open(self.asset_info_path))}
+        all_assets = list(torch.load(first_motion_file, map_location="cpu", weights_only=False)["motion_asset_ids"])
+        asset_ids = sorted(all_assets)
+        if max_shapes:
+            asset_ids = asset_ids[:max_shapes]
+        for a in asset_ids:
+            if not (asset_dir / (a + "_smpl.xml")).is_file():
+                raise FileNotFoundError(asset_dir / (a + "_smpl.xml"))
+        self.asset_ids = asset_ids
+        self.first_motion_file = first_motion_file
+
+        motion_config = MotionLibConfig(
+            motion_file=str(first_motion_file),
+            get_motion_state_use_blend=configs["motion_lib"].get_motion_state_use_blend,
+        )
+        robot.asset.selected_asset_ids = asset_ids
+        sim_config.num_envs = len(asset_ids)
+        sim_config.headless = True
+        fabric = Fabric(accelerator="gpu", devices=1, num_nodes=1, loggers=[], callbacks=[])
+        fabric.launch()
+        terrain_config, sim_config = convert_friction_for_simulator(configs["terrain"], sim_config)
+        components = build_all_components(
+            terrain_config=terrain_config, scene_lib_config=configs["scene_lib"],
+            motion_lib_config=motion_config, simulator_config=sim_config,
+            robot_config=robot, device=fabric.device, morphology_asset_ids=asset_ids,
+        )
+        env = get_class(env_config._target_)(config=env_config, robot_config=robot, device=fabric.device, **components)
+        sim = env.simulator
+        if list(sim.env_id_to_asset_name) != asset_ids:
+            raise RuntimeError("Simulator env-to-body assignment does not match.")
+        if sim.control_type != ControlType.BUILT_IN_PD:
+            raise ValueError("Requires built-in PD control.")
+        if getattr(sim, "_push_enabled", False):
+            raise ValueError("Push randomization must be off.")
+        self.decimation = int(sim.decimation)
+        if self.decimation != 2:
+            raise ValueError("Expected decimation 2 (60 Hz physics, 30 Hz control); got %d" % self.decimation)
+        agent = get_class(configs["agent"]._target_)(config=configs["agent"], env=env, fabric=fabric, root_dir=checkpoint.parent)
+        agent.setup()
+        agent.load(str(checkpoint), load_env=False)
+        agent.eval()
+        self.env, self.sim, self.agent, self.robot, self.dev = env, sim, agent, robot, fabric.device
+        self.checkpoint, self.config_path = checkpoint, config_path
+        self.loaded_motion_file = first_motion_file
+
+        dof_order = sim.data_conversion.dof_convert_to_common.cpu().numpy()
+        body_order = sim.data_conversion.body_convert_to_common.cpu().numpy()
+        props = {k: [] for k in ("effort", "stiffness", "damping", "armature")}
+        masses = []
+        for handle_env, actor in zip(sim._envs, sim._humanoid_handles):
+            dp = sim._gym.get_actor_dof_properties(handle_env, actor)
+            for k in props:
+                props[k].append(torch.tensor(dp[k][dof_order].copy()))
+            bodies = sim._gym.get_actor_rigid_body_properties(handle_env, actor)
+            masses.append(torch.tensor([bodies[j].mass for j in body_order]))
+        self.props = {k: torch.stack(v) for k, v in props.items()}
+        self.masses = torch.stack(masses)
+        self.hinge = robot.kinematic_info.hinge_axes_map
+        self.sub_dt = env.dt / self.decimation
+        self.body_names = list(robot.kinematic_info.body_names)
+        self.dof_names = list(robot.kinematic_info.dof_names)
+        geom_pts, geom_rad = U.load_body_geoms([asset_dir / (a + "_smpl.xml") for a in asset_ids], self.body_names)
+        self.geom_pts, self.geom_rad = geom_pts.to(self.dev), geom_rad.to(self.dev)
+        self.env_ids = torch.arange(len(asset_ids), device=self.dev)
+
+        # ---- hooks (installed once; capture only while a rollout runs) -----
+        self.submitted = {}
+        original_apply_targets = sim._apply_simulator_pd_targets
+
+        def record_targets(targets):
+            self.submitted["last"] = targets[:, sim.data_conversion.dof_convert_to_common].clone()
+            original_apply_targets(targets)
+
+        sim._apply_simulator_pd_targets = record_targets
+        self.reset_capture = {}
+        self._original_reset_envs = sim.reset_envs
+
+        def record_reset(new_states, new_object_states=None, env_ids=None):
+            self.reset_capture["state"] = {k: getattr(new_states, k).detach().cpu().clone()
+                                           for k in ("root_pos", "root_rot", "root_vel", "root_ang_vel", "dof_pos", "dof_vel")}
+            return self._original_reset_envs(new_states, new_object_states, env_ids)
+
+        self._record_reset = record_reset
+        self._original_simulate = sim._simulate
+
+        self.split_of = load_splits(split_dir)
+        self.ckpt_sha = sha256(checkpoint)
+        self.commit, self.dirty = git_state(Path(__file__).resolve().parents[1])
+        self.rec_sha = sha256(Path(__file__))
+        self.io_sha = sha256(Path(__file__).resolve().parent / "physics_dataset_io.py")
+        self.build_s = time.time() - t_start
+
+    # ---- per clip --------------------------------------------------------------
+    def _clip_variants(self, motion_path):
+        """Map env i (body asset_ids[i]) to its motion index in the clip file."""
+        import numpy as np
+        torch = self.torch
+        data = torch.load(motion_path, map_location="cpu", weights_only=False)
+        clip_ids, all_assets = list(data["motion_clip_ids"]), list(data["motion_asset_ids"])
+        if len(set(clip_ids)) != 1 or len(set(all_assets)) != len(all_assets):
+            raise ValueError("Clip file must hold one clip with unique body variants.")
+        where = {a: i for i, a in enumerate(all_assets)}
+        missing = [a for a in self.asset_ids if a not in where]
+        if missing:
+            raise ValueError("Clip file lacks bodies the env was built with: %s" % missing[:5])
+        selected = [where[a] for a in self.asset_ids]
+        betas = data["motion_betas"][selected].clone()
+        genders = [data["motion_genders"][i] for i in selected]
+        for i, a in enumerate(self.asset_ids):
+            if not np.allclose(betas[i].numpy(), self.asset_info[a]["betas"], atol=1e-5, rtol=0):
+                raise ValueError("Motion/asset betas disagree: " + a)
+            if genders[i] != self.asset_info[a]["gender"]:
+                raise ValueError("Motion/asset gender disagree: " + a)
+        return dict(clip_id=clip_ids[0], selected=selected, betas=betas, genders=genders,
+                    gender_ids=data["motion_gender_ids"][selected].clone(),
+                    ref_num_frames=data["motion_num_frames"][selected].clone())
+
+    def _load_motion(self, motion_path):
+        if motion_path == self.loaded_motion_file:
+            return
+        lib = self.env.motion_lib
+        lib.load_from_file(str(motion_path))
+        lib.motion_file = str(motion_path)
+        lib._asset_id_to_motion_ids_cache = None
+        lib._clip_id_to_motion_ids_cache = None
+        if getattr(self.env_config, "ref_contact_smooth_window", 0) > 0:
+            lib.smooth_contacts(self.env_config.ref_contact_smooth_window)
+        self.env.motion_manager.on_motion_lib_reloaded()
+        self.loaded_motion_file = motion_path
+
+    def record(self, motion_path, out_dir, slim=True):
+        """Record one clip file into out_dir. Returns (rollout rows, written paths)."""
+        import physics_dataset_io as IO
+        torch, U, env, sim, agent = self.torch, self.U, self.env, self.sim, self.agent
+        t0 = time.time()
+        motion_path = Path(motion_path).resolve()
+        info = self._clip_variants(motion_path)
+        self._load_motion(motion_path)
+        V, dev, dec = len(self.asset_ids), self.dev, self.decimation
+        motion_ids = torch.tensor(info["selected"], device=dev)
+        lengths = env.motion_lib.get_motion_length(motion_ids).detach().cpu()
+        if not torch.allclose(lengths, lengths[0].expand_as(lengths)):
+            raise ValueError("Variants differ in length; per-variant masking not implemented yet.")
+        steps = int(math.floor(float(lengths.max()) / env.dt + 1e-4))
+
+        frames, control = {}, {}
+        sub_counter = {"n": 0}
+
+        def put(name, tensor):
+            frames.setdefault(name, []).append(tensor.detach().to("cpu", copy=True))
+
+        def cput(name, tensor):
+            control.setdefault(name, []).append(tensor.detach().to("cpu", copy=True))
+
+        def capture_substep():
+            # Refresh is read-only; _physics_step refreshes again at the end of the loop.
+            sim._refresh_sim_tensors()
+            st = sim.get_robot_state()
+            k = sub_counter["n"] + 1  # substep index after this simulate()
+            t = torch.full((V,), k * self.sub_dt, device=dev)
+            ref = env.motion_lib.get_motion_state(motion_ids, t)
+            # Offset from clip frame to world: same rule the mimic controller uses.
+            offset = env.get_spawn_to_ref_pose_offset_with_terrain_height_correction(ref.rigid_body_pos)[:, 0, :]
+            pos = st.rigid_body_pos - offset[:, None, :]
+            put("time_s", t)
+            put("world_offset_m", offset)
+            put("body_pos_m", pos)
+            put("body_rot_xyzw", st.rigid_body_rot)
+            put("body_vel_m_s", st.rigid_body_vel)
+            put("body_ang_vel_rad_s", st.rigid_body_ang_vel)
+            put("dof_pos_rad", st.dof_pos)
+            put("dof_vel_rad_s", st.dof_vel)
+            put("local_rot_xyzw", self.dof_to_local(st.dof_pos, self.hinge, True))
+            put("contact_force_N", sim.get_bodies_contact_buf().rigid_body_contact_forces)
+            low = U.lowest_geom_points(st.rigid_body_pos, st.rigid_body_rot, self.geom_pts, self.geom_rad)
+            put("ground_clearance_m", low[..., 2] - env.terrain.get_ground_heights(low[..., :2]))
+            put("pd_target_rad", self.submitted["last"])
+            put("ref_body_pos_m", ref.rigid_body_pos)
+            put("ref_dof_pos_rad", ref.dof_pos)
+            put("ref_dof_vel_rad_s", ref.dof_vel)
+            put("body_pos_error_m", (pos - ref.rigid_body_pos).norm(dim=-1))
+            sub_counter["n"] = k
+
+        def simulate_and_capture():
+            self._original_simulate()
+            capture_substep()
+
+        self.reset_capture.clear()
+        with torch.no_grad():
+            env.motion_manager.motion_ids[:] = motion_ids
+            env.motion_manager.motion_times[:] = 0
+            sim.reset_envs = self._record_reset
+            try:
+                obs, _ = env.reset(self.env_ids, sample_flat=True, disable_motion_resample=True)
+            finally:
+                sim.reset_envs = self._original_reset_envs
+            sim._simulate = simulate_and_capture
+            try:
+                for step in range(steps):
+                    obs_td = agent.obs_dict_to_tensordict(agent.add_agent_info_to_obs(obs))
+                    actions = agent.model(obs_td).get("mean_action")
+                    if actions is None:
+                        raise RuntimeError("Policy returned no mean_action.")
+                    # A nonfinite body is a failed variant (finalize_clip marks it); zero its
+                    # action so it can't poison PhysX for the others.
+                    actions = torch.nan_to_num(actions, nan=0.0, posinf=0.0, neginf=0.0)
+                    obs, _, done, terminated, _ = env.step(actions)
+                    if not torch.equal(env.motion_manager.motion_ids, motion_ids):
+                        raise RuntimeError("A motion was resampled mid-rollout.")
+                    ctx_err = (env.context.current.rigid_body_pos - env.context.mimic.ref_state.rigid_body_pos).norm(dim=-1)
+                    cput("ctx_body_pos_error_m", ctx_err)
+                    cput("raw_action", actions)
+                    cput("processed_action", env._current_processed_action)
+                    cput("done_flag", done)
+                    cput("terminated_flag", terminated)
+                    cput("motion_time_s", env.motion_manager.motion_times)
+            finally:
+                sim._simulate = self._original_simulate
+        t_rolled = time.time()
+
+        F = {k: torch.stack(v, dim=1) for k, v in frames.items()}  # [V, S, ...] at 60 Hz
+        C = {k: torch.stack(v, dim=1) for k, v in control.items()}  # [V, steps, ...] at 30 Hz
+        if F["time_s"].shape[1] != steps * dec:
+            raise RuntimeError("Captured %d substeps, expected %d" % (F["time_s"].shape[1], steps * dec))
+        # 30 Hz frames are the last substep of each control step; check against env.step's view.
+        err30 = F["body_pos_error_m"][:, dec - 1::dec]
+        fin = torch.isfinite(err30).all(-1).all(-1) & torch.isfinite(C["ctx_body_pos_error_m"]).all(-1).all(-1)
+        if fin.any() and not torch.allclose(err30[fin], C["ctx_body_pos_error_m"][fin], atol=1e-4):
+            raise RuntimeError("Substep capture disagrees with env.step state (max diff %.2e)" %
+                               (err30[fin] - C["ctx_body_pos_error_m"][fin]).abs().max())
+        if not torch.allclose(F["time_s"][:, dec - 1::dec], C["motion_time_s"], atol=1e-4):
+            raise RuntimeError("Sample clock disagrees with motion clock.")
+        for k in ("ctx_body_pos_error_m", "motion_time_s"):
+            C.pop(k)
+
+        initial = self.reset_capture["state"]
+        ctx = dict(
+            clip_id=info["clip_id"], split=self.split_of.get(info["clip_id"]), asset_ids=list(self.asset_ids),
+            genders=info["genders"], gender_ids=info["gender_ids"], betas=info["betas"],
+            ref_num_frames=info["ref_num_frames"], masses=self.masses, props=self.props,
+            initial=initial, decimation=dec, seed=self.seed, body_names=self.body_names, dof_names=self.dof_names,
+            metadata=dict(
+                checkpoint=str(self.checkpoint), checkpoint_sha256=self.ckpt_sha,
+                checkpoint_epoch=int(agent.current_epoch), config_sha256=sha256(self.config_path),
+                motion_file=motion_path.name, motion_sha256=sha256(motion_path),
+                asset_info_sha256=sha256(self.asset_info_path), recorder_sha256=self.rec_sha,
+                io_sha256=self.io_sha, recorder_git_commit=self.commit, recorder_git_dirty=self.dirty,
+                seed=self.seed, sim_fps=int(round(1 / self.sub_dt)), control_dt_s=env.dt,
+                ground_contact_margin_m=U.GROUND_CONTACT_MARGIN_M,
+                conventions=CONVENTIONS,
+                timing_s=dict(env_build_once=self.build_s, rollout=t_rolled - t0),
+            ),
+        )
+        rows, files = IO.finalize_clip(F, C, ctx, out_dir, slim=slim)
+        return rows, files
+
+    def close(self):
+        if hasattr(self.sim, "shutdown"):
+            self.sim.shutdown()
+
+
+CONVENTIONS = [
+    "World is Z-up, metres, radians. Quaternions are xyzw.",
+    "Bodies and DOFs are in ProtoMotions common order (body_names, dof_names).",
+    "60 Hz frames start at t = 1/60 s; frames 1, 3, 5, ... (0-based) are the 30 Hz control-step states.",
+    "body_pos_m is in the clip's own frame: world minus world_offset_m (per variant, constant on flat terrain).",
+    "Root state = body 0 (Pelvis): body_pos_m[..., 0, :] and root_rot_xyzw.",
+    "dof_pos_rad: each joint's 3 DOFs are an exponential map; theta and theta - 2*pi give the same rotation. "
+    "Local joint rotations are exp_map_to_quat(dof_pos) (physics_dataset_io.local_rot_from_dof); global body "
+    "rotations follow from the root rotation along the parent chain (global_rot_from_local).",
+    "ground_contact_bits: bit j set = body j has PhysX contact force > 0.01 N and the lowest point of its collision "
+    "geometry is within ground_contact_margin_m of the terrain.",
+    "success_0p5m: the 30 Hz mean-over-bodies position error never exceeds 0.5 m (as the MorphMimic evaluator).",
+    "Rollout rows: jerk (60 Hz and _30hz), success at 0.5/0.3/0.2/0.1 m, failure_reason, and summaries of fields "
+    "not stored per frame: PD-law torque (kp * rot_error - kd * dof_vel, clipped to the effort limit), "
+    "torque saturation, mechanical work, ground reaction force over body weight, contact fractions.",
+]
+
+
 def parser():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--checkpoint", type=Path, required=True)
-    p.add_argument("--motion-file", type=Path, required=True)
-    p.add_argument("--output-dir", type=Path, required=True)
+    p.add_argument("--motion-file", type=Path, nargs="+", required=True, help="One or more per-clip corpus files.")
+    p.add_argument("--output-dir", type=Path, required=True, help="Each clip goes to <output-dir>/<clip_id>/.")
     p.add_argument("--split-dir", type=Path, default=None, help="Folder with train/validation/test_ids.txt.")
-    p.add_argument("--rates", default="30,60", help="Comma list from {30,60}.")
+    p.add_argument("--full", action="store_true", help="Keep every recorded field (debugging, effort studies).")
     p.add_argument("--max-shapes", type=int, default=0, help="0 = all variants (debug only otherwise).")
     p.add_argument("--seed", type=int, default=42)
     return p
@@ -91,362 +416,21 @@ def parser():
 
 def main():
     args = parser().parse_args()
-    rates = sorted({int(r) for r in args.rates.split(",")})
-    if not set(rates) <= {30, 60}:
-        raise ValueError("--rates must be drawn from 30,60")
-    checkpoint = args.checkpoint.resolve()
-    motion_path = args.motion_file.resolve()
-    config_path = checkpoint.parent / "resolved_configs_inference.pt"
-    for path in (checkpoint, motion_path, config_path):
-        if not path.is_file():
-            raise FileNotFoundError(path)
-    output = args.output_dir.resolve()
-    output.mkdir(parents=True, exist_ok=True)
-    if any(output.iterdir()):
-        raise ValueError("Use a new, empty --output-dir.")
-    t_start = time.time()
-
-    from protomotions.utils.simulator_imports import import_simulator_before_torch
-    import_simulator_before_torch("isaacgym")
-    import numpy as np
-    import torch
-    import yaml
-    from lightning.fabric import Fabric
-    from protomotions.components.motion_lib import MotionLibConfig
-    from protomotions.robot_configs.base import ControlType
-    from protomotions.utils.component_builder import build_all_components
-    from protomotions.utils.hydra_replacement import get_class
-    from protomotions.utils.inference_utils import apply_backward_compatibility_fixes
-    from protomotions.simulator.base_simulator.utils import convert_friction_for_simulator
-    from protomotions.envs.obs.humanoid import dof_to_local
-    import physics_dataset_utils as U
-
-    Fabric.seed_everything(args.seed)
-    configs = torch.load(config_path, map_location="cpu", weights_only=False)
-    robot, sim_config, env_config = configs["robot"], configs["simulator"], configs["env"]
-    if "isaacgym" not in sim_config._target_:
-        raise ValueError("Requires an Isaac Gym checkpoint.")
-    apply_backward_compatibility_fixes(robot, sim_config, env_config)
-    if robot.reset_noise is not None or getattr(sim_config, "domain_randomization", None) is not None:
-        raise ValueError("Reset noise / domain randomization must be off for recording.")
-
-    data = torch.load(motion_path, map_location="cpu", weights_only=False)
-    clip_ids, all_assets = list(data["motion_clip_ids"]), list(data["motion_asset_ids"])
-    if len(set(clip_ids)) != 1 or len(set(all_assets)) != len(all_assets):
-        raise ValueError("Clip file must hold one clip with unique body variants.")
-    clip_id = clip_ids[0]
-    selected = sorted(range(len(all_assets)), key=lambda i: all_assets[i])
-    if args.max_shapes:
-        selected = selected[: args.max_shapes]
-    asset_ids = [all_assets[i] for i in selected]
-    betas = data["motion_betas"][selected].clone()
-    gender_ids = data["motion_gender_ids"][selected].clone()
-    genders = [data["motion_genders"][i] for i in selected]
-    num_frames_ref = data["motion_num_frames"][selected].clone()
-    asset_dir = Path(robot.asset.asset_root) / robot.asset.asset_folder_name
-    asset_info_path = Path(robot.asset.asset_root) / robot.asset.asset_info_file
-    asset_info = {row["asset_id"]: row for row in yaml.safe_load(open(asset_info_path))}
-    for i, a in enumerate(asset_ids):
-        if a not in asset_info or not np.allclose(betas[i].numpy(), asset_info[a]["betas"], atol=1e-5, rtol=0):
-            raise ValueError("Motion/asset betas disagree: " + a)
-        if genders[i] != asset_info[a]["gender"]:
-            raise ValueError("Motion/asset gender disagree: " + a)
-        if not (asset_dir / (a + "_smpl.xml")).is_file():
-            raise FileNotFoundError(asset_dir / (a + "_smpl.xml"))
-    del data
-
-    motion_config = MotionLibConfig(
-        motion_file=str(motion_path),
-        get_motion_state_use_blend=configs["motion_lib"].get_motion_state_use_blend,
-    )
-    robot.asset.selected_asset_ids = asset_ids
-    sim_config.num_envs = len(selected)
-    sim_config.headless = True
-    fabric = Fabric(accelerator="gpu", devices=1, num_nodes=1, loggers=[], callbacks=[])
-    fabric.launch()
-    terrain_config, sim_config = convert_friction_for_simulator(configs["terrain"], sim_config)
-    components = build_all_components(
-        terrain_config=terrain_config, scene_lib_config=configs["scene_lib"],
-        motion_lib_config=motion_config, simulator_config=sim_config,
-        robot_config=robot, device=fabric.device, morphology_asset_ids=asset_ids,
-    )
-    env = get_class(env_config._target_)(config=env_config, robot_config=robot, device=fabric.device, **components)
-    sim = env.simulator
-    if list(sim.env_id_to_asset_name) != asset_ids:
-        raise RuntimeError("Simulator env-to-body assignment does not match.")
-    if sim.control_type != ControlType.BUILT_IN_PD:
-        raise ValueError("Requires built-in PD control.")
-    if getattr(sim, "_push_enabled", False):
-        raise ValueError("Push randomization must be off.")
-    decimation = int(sim.decimation)
-    if decimation != 2:
-        raise ValueError("Expected decimation 2 (60 Hz physics, 30 Hz control); got %d" % decimation)
-    agent = get_class(configs["agent"]._target_)(config=configs["agent"], env=env, fabric=fabric, root_dir=checkpoint.parent)
-    agent.setup()
-    agent.load(str(checkpoint), load_env=False)
-    agent.eval()
-    t_built = time.time()
-
-    dev = fabric.device
-    dof_order = sim.data_conversion.dof_convert_to_common.cpu().numpy()
-    body_order = sim.data_conversion.body_convert_to_common.cpu().numpy()
-    props = {k: [] for k in ("effort", "stiffness", "damping", "armature", "friction")}
-    masses = []
-    for handle_env, actor in zip(sim._envs, sim._humanoid_handles):
-        dp = sim._gym.get_actor_dof_properties(handle_env, actor)
-        for k in props:
-            props[k].append(torch.tensor(dp[k][dof_order].copy()))
-        bodies = sim._gym.get_actor_rigid_body_properties(handle_env, actor)
-        masses.append(torch.tensor([bodies[j].mass for j in body_order]))
-    props = {k: torch.stack(v) for k, v in props.items()}
-    masses = torch.stack(masses)
-
-    motion_ids = torch.tensor(selected, device=dev)
-    env_ids = torch.arange(len(selected), device=dev)
-    lengths = env.motion_lib.get_motion_length(motion_ids).detach().cpu()
-    steps = int(math.floor(float(lengths.max()) / env.dt + 1e-4))
-    if not torch.allclose(lengths, lengths[0].expand_as(lengths)):
-        raise ValueError("Variants differ in length; per-variant masking not implemented yet.")
-    hinge = robot.kinematic_info.hinge_axes_map
-    sub_dt = env.dt / decimation
-    body_names = list(robot.kinematic_info.body_names)
-    geom_pts, geom_rad = U.load_body_geoms([asset_dir / (a + "_smpl.xml") for a in asset_ids], body_names)
-    geom_pts, geom_rad = geom_pts.to(dev), geom_rad.to(dev)
-
-    # ---- hooks -------------------------------------------------------------
-    submitted = {}
-    original_apply_targets = sim._apply_simulator_pd_targets
-
-    def record_targets(targets):
-        submitted["last"] = targets[:, sim.data_conversion.dof_convert_to_common].clone()
-        original_apply_targets(targets)
-
-    sim._apply_simulator_pd_targets = record_targets
-
-    reset_capture = {}
-    original_reset_envs = sim.reset_envs
-
-    def record_reset(new_states, new_object_states=None, env_ids=None):
-        reset_capture["state"] = {k: getattr(new_states, k).detach().cpu().clone()
-                                  for k in ("root_pos", "root_rot", "root_vel", "root_ang_vel", "dof_pos", "dof_vel")}
-        return original_reset_envs(new_states, new_object_states, env_ids)
-
-    sim.reset_envs = record_reset
-
-    frames = {}
-    sub_counter = {"n": 0}
-    step_ctx = {"step": 0}
-
-    def put(name, tensor):
-        frames.setdefault(name, []).append(tensor.detach().to("cpu", copy=True))
-
-    def ref_at(times):
-        ref = env.motion_lib.get_motion_state(motion_ids, times)
-        return ref
-
-    def capture_substep():
-        # Refresh is read-only; _physics_step refreshes again at the end of the loop.
-        sim._refresh_sim_tensors()
-        st = sim.get_robot_state()
-        k = sub_counter["n"] + 1  # substep index after this simulate()
-        t = torch.full((len(selected),), k * sub_dt, device=dev)
-        ref = ref_at(t)
-        # Offset from clip frame to world: same rule the mimic controller uses.
-        offset = env.get_spawn_to_ref_pose_offset_with_terrain_height_correction(ref.rigid_body_pos)[:, 0, :]
-        pos = st.rigid_body_pos - offset[:, None, :]
-        err = (pos - ref.rigid_body_pos).norm(dim=-1)
-        put("time_s", t)
-        put("world_offset_m", offset)
-        put("body_pos_m", pos)
-        put("body_rot_xyzw", st.rigid_body_rot)
-        put("body_vel_m_s", st.rigid_body_vel)
-        put("body_ang_vel_rad_s", st.rigid_body_ang_vel)
-        put("dof_pos_rad", st.dof_pos)
-        put("dof_vel_rad_s", st.dof_vel)
-        put("local_rot_xyzw", dof_to_local(st.dof_pos, hinge, True))
-        put("contact_force_N", sim.get_bodies_contact_buf().rigid_body_contact_forces)
-        # Lowest point of each body's collision geometry relative to the terrain under it.
-        low = U.lowest_geom_points(st.rigid_body_pos, st.rigid_body_rot, geom_pts, geom_rad)
-        put("ground_clearance_m", low[..., 2] - env.terrain.get_ground_heights(low[..., :2]))
-        put("pd_target_rad", submitted["last"])
-        put("ref_body_pos_m", ref.rigid_body_pos)
-        put("ref_dof_pos_rad", ref.dof_pos)
-        put("ref_dof_vel_rad_s", ref.dof_vel)
-        put("body_pos_error_m", err)
-        sub_counter["n"] = k
-        return err
-
-    original_simulate = sim._simulate
-
-    def simulate_and_capture():
-        original_simulate()
-        capture_substep()
-
-    # ---- rollout -----------------------------------------------------------
-    control = {}
-
-    def cput(name, tensor):
-        control.setdefault(name, []).append(tensor.detach().to("cpu", copy=True))
-
-    with torch.no_grad():
-        env.motion_manager.motion_ids[:] = motion_ids
-        env.motion_manager.motion_times[:] = 0
-        obs, _ = env.reset(env_ids, sample_flat=True, disable_motion_resample=True)
-        sim.reset_envs = original_reset_envs
-        sim._simulate = simulate_and_capture
-        for step in range(steps):
-            step_ctx["step"] = step
-            obs_td = agent.obs_dict_to_tensordict(agent.add_agent_info_to_obs(obs))
-            actions = agent.model(obs_td).get("mean_action")
-            if actions is None or not torch.isfinite(actions).all():
-                raise RuntimeError("Policy returned no / nonfinite mean_action.")
-            obs, _, done, terminated, _ = env.step(actions)
-            if not torch.equal(env.motion_manager.motion_ids, motion_ids):
-                raise RuntimeError("A motion was resampled mid-rollout.")
-            # Cross-check: the controller's reference and current state equal our last substep.
-            ctx_err = (env.context.current.rigid_body_pos - env.context.mimic.ref_state.rigid_body_pos).norm(dim=-1)
-            cput("ctx_body_pos_error_m", ctx_err)
-            cput("raw_action", actions)
-            cput("processed_action", env._current_processed_action)
-            cput("done_flag", done)
-            cput("terminated_flag", terminated)
-            cput("motion_time_s", env.motion_manager.motion_times)
-            if step == 0:
-                print("Error after first control step, worst body variant: %.4f m" % ctx_err.mean(-1).max(), flush=True)
-            if (step + 1) % 50 == 0 or step + 1 == steps:
-                print("step %d/%d mean err %.4f m" % (step + 1, steps, ctx_err.mean()), flush=True)
-        sim._simulate = original_simulate
-    t_rolled = time.time()
-
-    # ---- assemble ----------------------------------------------------------
-    F = {k: torch.stack(v, dim=1) for k, v in frames.items()}  # [N, S, ...] at 60 Hz
-    C = {k: torch.stack(v, dim=1) for k, v in control.items()}  # [N, steps, ...] at 30 Hz
-    del frames, control
-    nsub = F["time_s"].shape[1]
-    if nsub != steps * decimation:
-        raise RuntimeError("Captured %d substeps, expected %d" % (nsub, steps * decimation))
-    for k, v in F.items():
-        if v.is_floating_point() and not torch.isfinite(v).all():
-            raise RuntimeError("Nonfinite values in " + k)
-    F["pd_torque_Nm"], F["torque_saturated"] = U.pd_torque(
-        F["pd_target_rad"], F["dof_pos_rad"], F["dof_vel_rad_s"],
-        props["stiffness"][:, None], props["damping"][:, None], props["effort"][:, None])
-    F.update(U.split_contacts(F["contact_force_N"], F["ground_clearance_m"]))
-    nb = len(body_names)
-    ref_local_rot = U.exp_map_to_quat(F["ref_dof_pos_rad"].reshape(F["ref_dof_pos_rad"].shape[:2] + (-1, 3)))
-    if ref_local_rot.shape[2] != nb - 1:
-        raise RuntimeError("Expected one 3-DOF joint per non-root body.")
-    # 30 Hz frames are the last substep of each control step; check they match env.step's view.
-    err30 = F["body_pos_error_m"][:, decimation - 1::decimation]
-    if not torch.allclose(err30, C["ctx_body_pos_error_m"], atol=1e-4):
-        raise RuntimeError("Substep capture disagrees with env.step state (max diff %.2e)" %
-                           (err30 - C["ctx_body_pos_error_m"]).abs().max())
-    if not torch.allclose(F["time_s"][:, decimation - 1::decimation], C["motion_time_s"], atol=1e-4):
-        raise RuntimeError("Sample clock disagrees with motion clock.")
-
-    split_of = load_splits(args.split_dir)
-    ckpt_sha = sha256(checkpoint)
-    commit, dirty = git_state(Path(__file__).resolve().parents[1])
-    rec_sha = sha256(Path(__file__))
-    initial = reset_capture["state"]
-
-    rows_by_rate = {}
-    for rate in rates:
-        stride = 60 // rate
-        idx = slice(stride - 1, None, stride)
-        e = F["body_pos_error_m"][:, idx].mean(-1)  # [N, T] mean over bodies
-        # Success is judged at 30 Hz, like the evaluator; 60 Hz max reported alongside.
-        e30 = F["body_pos_error_m"][:, decimation - 1::decimation].mean(-1)
-        jerk = U.jerk_stats(F["local_rot_xyzw"][:, idx], ref_local_rot[:, idx],
-                            F["body_pos_m"][:, idx], F["ref_body_pos_m"][:, idx], 1.0 / rate)
-        rows = []
-        for i, a in enumerate(asset_ids):
-            over = (e30[i] > 0.5).nonzero()
-            row = dict(
-                clip_id=clip_id, mirrored=clip_id.startswith("M"), split=split_of.get(clip_id),
-                asset_id=a, gender=genders[i], gender_id=int(gender_ids[i]), betas=betas[i].tolist(),
-                rate_hz=rate, num_frames=int(e.shape[1]), ref_num_frames=int(num_frames_ref[i]),
-                mean_error_m=float(e30[i].mean()), max_error_m=float(e30[i].max()),
-                max_error_60hz_m=float(F["body_pos_error_m"][i].mean(-1).max()),
-                first_step_over_0p5m=int(over[0]) + 1 if len(over) else None,
-                terminated_any=bool(C["terminated_flag"][i].any()), done_any=bool(C["done_flag"][i].any()),
-                mass_kg=float(masses[i].sum()), seed=args.seed,
-                torque_saturated_frac=float(F["torque_saturated"][i, idx].float().mean()),
-                ground_contact_frac=float(F["ground_contact_flag"][i, idx].any(-1).float().mean()),
-            )
-            row.update({k: float(v[i]) for k, v in jerk.items()})
-            for th in THRESHOLDS:
-                row["success_%sm" % str(th).replace(".", "p")] = bool(e30[i].max() <= th)
-            rows.append(row)
-        rows_by_rate[rate] = rows
-
-    meta = dict(
-        schema_version=2, ground_contact_margin_m=U.GROUND_CONTACT_MARGIN_M, clip_id=clip_id, num_variants=len(asset_ids), asset_ids=asset_ids,
-        checkpoint=str(checkpoint), checkpoint_sha256=ckpt_sha, checkpoint_epoch=int(agent.current_epoch),
-        config_sha256=sha256(config_path), motion_file=motion_path.name, motion_sha256=sha256(motion_path),
-        asset_info_sha256=sha256(asset_info_path), recorder_sha256=rec_sha,
-        recorder_git_commit=commit, recorder_git_dirty=dirty, seed=args.seed,
-        sim_fps=int(round(1 / sub_dt)), decimation=decimation, control_dt_s=env.dt, physx_substeps=getattr(sim_config.sim, "substeps", None) if hasattr(sim_config, "sim") else None,
-        body_names=list(robot.kinematic_info.body_names), dof_names=list(robot.kinematic_info.dof_names),
-        local_rot_joint_names=list(robot.kinematic_info.body_names)[1:],
-        conventions=[
-            "World is Z-up, metres, radians. Quaternions are xyzw.",
-            "Bodies and DOFs are in ProtoMotions common order (body_names, dof_names).",
-            "Positions (body_pos_m, ref_body_pos_m) are in the clip's own frame: world minus world_offset_m.",
-            "Root state = body 0 (Pelvis) of body_pos_m/body_rot_xyzw/body_vel_m_s/body_ang_vel_rad_s.",
-            "local_rot_xyzw: 23 articulated joints (body_names[1:]), from dof_pos via dof_to_local.",
-            "Frames start at t = 1/rate; the commanded reset state (t = 0) is initial_*.",
-            "Velocities are world-frame, from PhysX.",
-            "dof_pos_rad: each joint's 3 DOFs are an exponential map; theta and theta - 2*pi give the same rotation, so use local_rot_xyzw for anything rotational.",
-            "pd_torque_Nm: PD-law estimate kp * rot_error(dof_pos -> pd_target) - kd * dof_vel, clipped to effort_limit_Nm (torque_saturated where clipped). The DOF force sensor is not saved: in the stage-1 run it read about 0.2 Nm and did not track the PD drive.",
-            "contact_force_N: PhysX net contact force per body, ground plus self-collision.",
-            "ground_clearance_m: lowest point of the body's collision geom minus terrain height under it (negative = penetration).",
-            "ground_contact_flag = |contact force| > 0.01 N and ground_clearance_m < ground_contact_margin_m; self_contact_flag = in contact otherwise.",
-            "ground_reaction_force_N: contact_force_N summed over bodies (self-collision pairs cancel). PhysX reports the last substep, so it is noisy frame to frame.",
-            "Jerk (rollouts.jsonl): mean norm of the angular jerk of local_rot_xyzw (rad/s^3) and linear jerk of body_pos_m (m/s^3) at the file's rate, recorded and reference, and their ratios.",
-            "pd_target_rad is the target submitted to PhysX; constant within a control step.",
-            "raw_action / processed_action / done / terminated are per control step (30 Hz).",
-            "Success uses the 30 Hz mean-over-bodies position error, as the evaluator does.",
-        ],
-        timing_s=dict(build=t_built - t_start, rollout=t_rolled - t_built),
-    )
-
-    per_variant = dict(
-        asset_ids=asset_ids, betas=betas, gender_ids=gender_ids, body_mass_kg=masses,
-        effort_limit_Nm=props["effort"], pd_stiffness=props["stiffness"], pd_damping=props["damping"],
-        armature=props["armature"], joint_friction=props["friction"],
-        initial_root_pos_world_m=initial["root_pos"], initial_root_rot_xyzw=initial["root_rot"],
-        initial_root_vel_m_s=initial["root_vel"], initial_root_ang_vel_rad_s=initial["root_ang_vel"],
-        initial_dof_pos_rad=initial["dof_pos"], initial_dof_vel_rad_s=initial["dof_vel"],
-    )
-    for rate in rates:
-        stride = 60 // rate
-        idx = slice(stride - 1, None, stride)
-        ok = torch.tensor([r["success_0p5m"] for r in rows_by_rate[rate]])
-        for tag, mask in (("", ok), ("_failed", ~ok)):
-            if not mask.any():
-                continue
-            sel = mask.nonzero().squeeze(1)
-            out = {k: v[sel][:, idx].contiguous() for k, v in F.items() if k != "time_s"}
-            out["time_s"] = F["time_s"][0, idx].clone()
-            for k in ("raw_action", "processed_action", "done_flag", "terminated_flag"):
-                out[k + "_30hz"] = C[k][sel].contiguous()
-            for k, v in per_variant.items():
-                out[k] = [v[j] for j in sel.tolist()] if isinstance(v, list) else v[sel].clone()
-            out["metadata"] = dict(meta, rate_hz=rate, kept="success_0p5m" if not tag else "failed_0p5m")
-            name = "%s_%dhz%s.pt" % (clip_id, rate, tag)
-            tmp = output / (name + ".tmp")
-            torch.save(out, tmp)
-            tmp.replace(output / name)
-        with open(output / ("%s_%dhz_rollouts.jsonl" % (clip_id, rate)), "w") as s:
-            for r in rows_by_rate[rate]:
-                s.write(json.dumps(r) + "\n")
-    meta["timing_s"]["total"] = time.time() - t_start
-    with open(output / ("%s_metadata.json" % clip_id), "w") as s:
-        json.dump(meta, s, indent=2)
-    print("Saved %s: %d variants, %d control steps, timing %s" % (clip_id, len(asset_ids), steps, meta["timing_s"]), flush=True)
-    if hasattr(sim, "shutdown"):
-        sim.shutdown()
+    rec = PhysicsRecorder(args.checkpoint, args.motion_file[0], seed=args.seed,
+                          split_dir=args.split_dir, max_shapes=args.max_shapes)
+    try:
+        for motion_file in args.motion_file:
+            clip_id = motion_file.stem
+            out = args.output_dir.resolve() / clip_id
+            if out.exists() and any(out.iterdir()):
+                raise ValueError("Output folder %s is not empty." % out)
+            t = time.time()
+            rows, files = rec.record(motion_file, out, slim=not args.full)
+            ok = sum(r["success_0p5m"] for r in rows)
+            print("Saved %s: %d/%d variants succeeded, %.1f s, %s" % (clip_id, ok, len(rows), time.time() - t,
+                                                                    [f.name for f in files]), flush=True)
+    finally:
+        rec.close()
 
 
 if __name__ == "__main__":
