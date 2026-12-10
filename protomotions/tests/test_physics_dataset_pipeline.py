@@ -81,7 +81,8 @@ def test_validator_catches_problems(tmp_path):
     bits = d["ground_contact_bits"].clone()
     bits[:] |= 1 << 11  # Chest on the ground all the time
     bad["ground_contact_bits"] = bits
-    assert any("Chest" in p for p in VC.validate(bad, rows))
+    assert not any("Chest" in p for p in VC.validate(bad, rows))  # floor motions are allowed ...
+    assert any("Chest" in w for w in VC.contact_warnings(bad))  # ... but flagged
     bad = dict(d)
     bad["dof_pos_rad"] = d["dof_pos_rad"][:, :-1]
     assert VC.validate(bad, rows)

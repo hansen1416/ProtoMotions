@@ -79,11 +79,6 @@ def validate(d, rows=None, max_world_offset_dev_m=1e-4, max_fk_rot_err_rad=1e-3)
             continue
         if not meta.get(k):
             p.append("metadata lacks %s" % k)
-    # Ground contact should only appear on bodies that can plausibly touch the ground.
-    flags = IO.unpack_bits(d["ground_contact_bits"], B)
-    for j, n in enumerate(names):
-        if n not in FOOTISH and flags[..., j].float().mean() > 0.05:
-            p.append("ground contact on %s in %.0f%% of frames" % (n, 100 * float(flags[..., j].float().mean())))
     if rows is not None:
         if len(rows) != V:
             p.append("rollouts: %d rows for %d variants" % (len(rows), V))
@@ -95,6 +90,27 @@ def validate(d, rows=None, max_world_offset_dev_m=1e-4, max_fk_rot_err_rad=1e-3)
             if any(r["clip_id"] != meta.get("clip_id") for r in rows):
                 p.append("rollouts: clip_id differs")
     return p
+
+
+def contact_warnings(d):
+    """Ground contact on bodies other than feet/hands/knees/... in more than 5% of frames.
+
+    A warning, not a problem: real floor motions (lying down, crawling, push-ups, e.g.
+    001975 "lays in a push-up position") put the torso on the ground. It can also mean
+    the contact classification is broken, so the driver logs it in the ledger row."""
+    names = d["metadata"]["body_names"]
+    flags = IO.unpack_bits(d["ground_contact_bits"], len(names))
+    w = []
+    for j, n in enumerate(names):
+        frac = float(flags[..., j].float().mean())
+        if n not in FOOTISH and frac > 0.05:
+            w.append("ground contact on %s in %.0f%% of frames" % (n, 100 * frac))
+    return w
+
+
+def clip_dir_warnings(clip_dir, clip_id):
+    pt = Path(clip_dir) / IO.clip_file_names(clip_id)[0]
+    return contact_warnings(torch.load(pt, map_location="cpu", weights_only=False))
 
 
 def validate_clip_dir(clip_dir, clip_id):
@@ -121,7 +137,8 @@ def main():
         rows_path = f.with_name(f.name.replace("_60hz.pt", "_60hz_rollouts.jsonl"))
         rows = [json.loads(x) for x in open(rows_path) if x.strip()] if rows_path.is_file() else None
         p = validate(d, rows)
-        print("%s: %s" % (f, "ok" if not p else "; ".join(p)))
+        w = contact_warnings(d) if not p else []
+        print("%s: %s%s" % (f, "ok" if not p else "; ".join(p), (" (warning: %s)" % "; ".join(w)) if w else ""))
         bad += bool(p)
     sys.exit(1 if bad else 0)
 

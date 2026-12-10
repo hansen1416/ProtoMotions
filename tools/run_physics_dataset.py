@@ -387,7 +387,7 @@ class Driver:
                 append_jsonl(self.ledger_path, dict(
                     time=now(), clip_id=item["clip_id"], split=item.get("split"), status="done",
                     files=info, recorder_seconds=item.get("_seconds"), num_success=item.get("_num_success"),
-                    num_variants=item.get("_num_variants")), self.lock)
+                    num_variants=item.get("_num_variants"), warnings=item.get("_warnings", [])), self.lock)
                 self.counts["uploaded"] += 1
             except Exception as e:
                 self.log_error(item["clip_id"], "upload", e)
@@ -454,6 +454,9 @@ class Driver:
                     problems = VC.validate_clip_dir(clip_dir, item["clip_id"])
                     if problems:
                         raise RuntimeError("validation: " + "; ".join(problems))
+                    item["_warnings"] = VC.clip_dir_warnings(clip_dir, item["clip_id"])
+                    if item["_warnings"]:
+                        print("[%s] WARNING %s: %s" % (now(), item["clip_id"], "; ".join(item["_warnings"])), flush=True)
                     item["_seconds"] = round(time.time() - t, 2)
                     item["_num_success"] = sum(bool(r["success_0p5m"]) for r in rows)
                     item["_num_variants"] = len(rows)
@@ -542,6 +545,10 @@ def main(argv=None):
     if args.recorder == "isaacgym":
         if args.checkpoint is None:
             raise SystemExit("--checkpoint is required for --recorder isaacgym")
+        # Isaac Gym must be imported before torch; run() imports the validator (torch)
+        # before the first clip builds the recorder.
+        from protomotions.utils.simulator_imports import import_simulator_before_torch
+        import_simulator_before_torch("isaacgym")
 
         def factory(first_clip):
             from record_physics_dataset import PhysicsRecorder

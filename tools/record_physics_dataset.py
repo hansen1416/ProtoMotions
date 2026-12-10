@@ -187,6 +187,7 @@ class PhysicsRecorder:
         geom_pts, geom_rad = U.load_body_geoms([asset_dir / (a + "_smpl.xml") for a in asset_ids], self.body_names)
         self.geom_pts, self.geom_rad = geom_pts.to(self.dev), geom_rad.to(self.dev)
         self.env_ids = torch.arange(len(asset_ids), device=self.dev)
+        self._rng_state = None  # saved at the first record(), restored before every later one
 
         # ---- hooks (installed once; capture only while a rollout runs) -----
         self.submitted = {}
@@ -196,6 +197,7 @@ class PhysicsRecorder:
             self.submitted["last"] = targets[:, sim.data_conversion.dof_convert_to_common].clone()
             original_apply_targets(targets)
 
+        self._original_apply_targets = original_apply_targets
         sim._apply_simulator_pd_targets = record_targets
         self.reset_capture = {}
         self._original_reset_envs = sim.reset_envs
@@ -216,6 +218,23 @@ class PhysicsRecorder:
         self.build_s = time.time() - t_start
 
     # ---- per clip --------------------------------------------------------------
+    def _get_rng_state(self):
+        import random
+        import numpy as np
+        torch = self.torch
+        return dict(py=random.getstate(), np=np.random.get_state(), torch=torch.get_rng_state(),
+                    cuda=torch.cuda.get_rng_state_all() if torch.cuda.is_available() else None)
+
+    def _set_rng_state(self, state):
+        import random
+        import numpy as np
+        torch = self.torch
+        random.setstate(state["py"])
+        np.random.set_state(state["np"])
+        torch.set_rng_state(state["torch"])
+        if state["cuda"] is not None:
+            torch.cuda.set_rng_state_all(state["cuda"])
+
     def _clip_variants(self, motion_path):
         """Map env i (body asset_ids[i]) to its motion index in the clip file."""
         import numpy as np
@@ -311,7 +330,30 @@ class PhysicsRecorder:
             capture_substep()
 
         self.reset_capture.clear()
+        # A clip must record the same whatever ran before it in this process:
+        # - Spawn points are drawn from numpy's RNG at reset (and float32 physics far from
+        #   the origin isn't translation-invariant), so every clip starts from the RNG state
+        #   the first clip saw.
+        # - Isaac Gym applies a reset only at the next simulate(), so the observation built
+        #   in env.reset() reads the previous clip's last body poses. Prime first: reset to
+        #   this clip's first pose, hold it with PD targets for one substep (not recorded),
+        #   then reset again for real. The step-0 observation then depends only on this clip.
+        # PhysX keeps some internal state across resets that Isaac Gym can't clear: on
+        # M004501 recorded 1st and 3rd in one process, 119/128 bodies were bit-identical
+        # and 9 differed by 0.1-8 cm (more priming substeps did not help). Only one clip
+        # per process is bit-exact.
+        if self._rng_state is None:
+            self._rng_state = self._get_rng_state()
         with torch.no_grad():
+            self._set_rng_state(self._rng_state)
+            env.motion_manager.motion_ids[:] = motion_ids
+            env.motion_manager.motion_times[:] = 0
+            env.reset(self.env_ids, sample_flat=True, disable_motion_resample=True)
+            hold = sim.get_robot_state().dof_pos[:, sim.data_conversion.dof_convert_to_sim]
+            self._original_apply_targets(hold.contiguous())
+            self._original_simulate()
+            sim._refresh_sim_tensors()
+            self._set_rng_state(self._rng_state)
             env.motion_manager.motion_ids[:] = motion_ids
             env.motion_manager.motion_times[:] = 0
             sim.reset_envs = self._record_reset
@@ -348,9 +390,12 @@ class PhysicsRecorder:
         if F["time_s"].shape[1] != steps * dec:
             raise RuntimeError("Captured %d substeps, expected %d" % (F["time_s"].shape[1], steps * dec))
         # 30 Hz frames are the last substep of each control step; check against env.step's view.
+        # Tolerance 1 mm: the two errors are computed differently in float32 with bodies up to
+        # ~240 m from the origin (clip 014404 differed by 0.12 mm on a 0.88 m error), while a
+        # capture one substep off would differ by millimetres to centimetres.
         err30 = F["body_pos_error_m"][:, dec - 1::dec]
         fin = torch.isfinite(err30).all(-1).all(-1) & torch.isfinite(C["ctx_body_pos_error_m"]).all(-1).all(-1)
-        if fin.any() and not torch.allclose(err30[fin], C["ctx_body_pos_error_m"][fin], atol=1e-4):
+        if fin.any() and not torch.allclose(err30[fin], C["ctx_body_pos_error_m"][fin], atol=1e-3):
             raise RuntimeError("Substep capture disagrees with env.step state (max diff %.2e)" %
                                (err30[fin] - C["ctx_body_pos_error_m"][fin]).abs().max())
         if not torch.allclose(F["time_s"][:, dec - 1::dec], C["motion_time_s"], atol=1e-4):
