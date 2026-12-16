@@ -40,6 +40,13 @@ Isaac Gym applies reset states only at the next simulate(), so the state read
 right after env.reset() is stale. Recorded frames therefore start at t = dt;
 the commanded reset state is stored separately as initial_*.
 
+Action filter (2026-12-16, option A of the chatter fix, see tools/action_filter.py):
+`--action-filter ema|butter2 --filter-cutoff-hz F` low-passes the policy's PD
+targets once per physics substep before PhysX sees them; `--pd-target-max-accel`
+turns on the simulator's existing PD-target acceleration clamp (off in training).
+Both default off, which records exactly as the pilot did. The settings are
+stored in the metadata under `action_filter`.
+
 Status: the refactor (persistent env, motion-lib swap, finalize_clip) has been
 checked on CPU only, through the shared finalize/validate path; run it on one
 clip in Isaac Gym and compare with the stage-1 numbers before the pilot.
@@ -86,7 +93,8 @@ def load_splits(split_dir):
 class PhysicsRecorder:
     """Isaac Gym env + frozen policy, built once; `record()` runs one clip."""
 
-    def __init__(self, checkpoint, first_motion_file, seed=42, split_dir=None, max_shapes=0):
+    def __init__(self, checkpoint, first_motion_file, seed=42, split_dir=None, max_shapes=0,
+                 action_filter="none", filter_cutoff_hz=None, pd_target_max_accel=None):
         t_start = time.time()
         checkpoint = Path(checkpoint).resolve()
         first_motion_file = Path(first_motion_file).resolve()
@@ -108,6 +116,7 @@ class PhysicsRecorder:
         from protomotions.simulator.base_simulator.utils import convert_friction_for_simulator
         from protomotions.envs.obs.humanoid import dof_to_local
         import physics_dataset_utils as U
+        import action_filter as AF
 
         self.torch, self.U, self.dof_to_local = torch, U, dof_to_local
         self.seed = seed
@@ -157,6 +166,8 @@ class PhysicsRecorder:
             raise ValueError("Requires built-in PD control.")
         if getattr(sim, "_push_enabled", False):
             raise ValueError("Push randomization must be off.")
+        if pd_target_max_accel is not None:
+            sim.config.pd_target_max_accel = float(pd_target_max_accel)
         self.decimation = int(sim.decimation)
         if self.decimation != 2:
             raise ValueError("Expected decimation 2 (60 Hz physics, 30 Hz control); got %d" % self.decimation)
@@ -182,6 +193,9 @@ class PhysicsRecorder:
         self.masses = torch.stack(masses)
         self.hinge = robot.kinematic_info.hinge_axes_map
         self.sub_dt = env.dt / self.decimation
+        self.filter = AF.make_filter(action_filter, filter_cutoff_hz, self.sub_dt)
+        self.filter_info = dict(self.filter.describe(), applied_to="pd_targets", rate_hz=int(round(1 / self.sub_dt)),
+                                pd_target_max_accel=sim.config.pd_target_max_accel)
         self.body_names = list(robot.kinematic_info.body_names)
         self.dof_names = list(robot.kinematic_info.dof_names)
         geom_pts, geom_rad = U.load_body_geoms([asset_dir / (a + "_smpl.xml") for a in asset_ids], self.body_names)
@@ -194,8 +208,13 @@ class PhysicsRecorder:
         original_apply_targets = sim._apply_simulator_pd_targets
 
         def record_targets(targets):
-            self.submitted["last"] = targets[:, sim.data_conversion.dof_convert_to_common].clone()
-            original_apply_targets(targets)
+            # Called once per control step with the policy's targets (simulator DOF order).
+            # Without a filter they go straight to PhysX, as in training. With one, the
+            # substep wrapper in record() filters and applies them before every simulate().
+            self.submitted["raw"] = targets.clone()
+            if self.filter.kind == "none":
+                self.submitted["last"] = targets[:, sim.data_conversion.dof_convert_to_common].clone()
+                original_apply_targets(targets)
 
         self._original_apply_targets = original_apply_targets
         sim._apply_simulator_pd_targets = record_targets
@@ -326,6 +345,10 @@ class PhysicsRecorder:
             sub_counter["n"] = k
 
         def simulate_and_capture():
+            if self.filter.kind != "none":
+                targets = self.filter.step(self.submitted["raw"]).contiguous()
+                self.submitted["last"] = targets[:, sim.data_conversion.dof_convert_to_common].clone()
+                self._original_apply_targets(targets)
             self._original_simulate()
             capture_substep()
 
@@ -361,6 +384,7 @@ class PhysicsRecorder:
                 obs, _ = env.reset(self.env_ids, sample_flat=True, disable_motion_resample=True)
             finally:
                 sim.reset_envs = self._original_reset_envs
+            self.filter.reset()  # starts from this clip's first policy target
             sim._simulate = simulate_and_capture
             try:
                 for step in range(steps):
@@ -417,6 +441,7 @@ class PhysicsRecorder:
                 io_sha256=self.io_sha, recorder_git_commit=self.commit, recorder_git_dirty=self.dirty,
                 seed=self.seed, sim_fps=int(round(1 / self.sub_dt)), control_dt_s=env.dt,
                 ground_contact_margin_m=U.GROUND_CONTACT_MARGIN_M,
+                action_filter=self.filter_info,
                 conventions=CONVENTIONS,
                 timing_s=dict(env_build_once=self.build_s, rollout=t_rolled - t0),
             ),
@@ -456,13 +481,20 @@ def parser():
     p.add_argument("--full", action="store_true", help="Keep every recorded field (debugging, effort studies).")
     p.add_argument("--max-shapes", type=int, default=0, help="0 = all variants (debug only otherwise).")
     p.add_argument("--seed", type=int, default=42)
+    p.add_argument("--action-filter", choices=("none", "ema", "butter2"), default="none",
+                   help="Low-pass the PD targets at the physics rate before PhysX (default none = as trained).")
+    p.add_argument("--filter-cutoff-hz", type=float, default=None, help="Cutoff for --action-filter.")
+    p.add_argument("--pd-target-max-accel", type=float, default=None,
+                   help="Turn on the simulator's PD-target acceleration clamp (rad per control step^2).")
     return p
 
 
 def main():
     args = parser().parse_args()
     rec = PhysicsRecorder(args.checkpoint, args.motion_file[0], seed=args.seed,
-                          split_dir=args.split_dir, max_shapes=args.max_shapes)
+                          split_dir=args.split_dir, max_shapes=args.max_shapes,
+                          action_filter=args.action_filter, filter_cutoff_hz=args.filter_cutoff_hz,
+                          pd_target_max_accel=args.pd_target_max_accel)
     try:
         for motion_file in args.motion_file:
             clip_id = motion_file.stem

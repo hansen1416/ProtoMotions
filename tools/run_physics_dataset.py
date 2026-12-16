@@ -534,6 +534,10 @@ def parser():
     p.add_argument("--sync-every-s", type=float, default=300.0)
     p.add_argument("--poll-s", type=float, default=5.0)
     p.add_argument("--seed", type=int, default=42)
+    p.add_argument("--action-filter", choices=("none", "ema", "butter2"), default="none",
+                   help="Low-pass the PD targets at the physics rate (see tools/action_filter.py).")
+    p.add_argument("--filter-cutoff-hz", type=float, default=None)
+    p.add_argument("--pd-target-max-accel", type=float, default=None)
     p.add_argument("--fake-variants", type=int, default=8)
     p.add_argument("--fake-fail-clips", default="")
     return p
@@ -552,7 +556,9 @@ def main(argv=None):
 
         def factory(first_clip):
             from record_physics_dataset import PhysicsRecorder
-            return PhysicsRecorder(args.checkpoint, first_clip, seed=args.seed, split_dir=args.split_dir)
+            return PhysicsRecorder(args.checkpoint, first_clip, seed=args.seed, split_dir=args.split_dir,
+                                   action_filter=args.action_filter, filter_cutoff_hz=args.filter_cutoff_hz,
+                                   pd_target_max_accel=args.pd_target_max_accel)
     else:
         def factory(first_clip):
             return FakeRecorder(args.fake_variants, [c for c in args.fake_fail_clips.split(",") if c])

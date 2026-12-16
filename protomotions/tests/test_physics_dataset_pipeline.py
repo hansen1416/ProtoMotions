@@ -98,7 +98,7 @@ def make_corpus(root, n=12):
     meta = {"manifests": {}}
     for s, cids in splits.items():
         lines = "".join(json.dumps({"clip_id": c, "file": c + ".pt"}) + "\n" for c in cids)
-        (split_dir / ("%s_manifest.jsonl" % s)).write_text(lines)
+        (split_dir / ("%s_manifest.jsonl" % s)).write_bytes(lines.encode())  # bytes: same hash on Windows
         (split_dir / ("%s_ids.txt" % s)).write_text("\n".join(cids) + "\n")
         meta["manifests"][s] = {"sha256": hashlib.sha256(lines.encode()).hexdigest(), "clip_count": len(cids)}
     (split_dir / "split_metadata.json").write_text(json.dumps(meta))
