@@ -2,11 +2,10 @@ cd /workspace && git clone -b feature/hhi https://github.com/hansen1416/ProtoMot
 
 apt update && apt install curl zip -y && curl https://rclone.org/install.sh | bash
 
-<!-- 1024-raw.zip -->
-gdown 14IYbHhMxKARQ9nnEitJXyHwGGP0SFKHG
+curl -fsSL https://claude.ai/install.sh | bash
 
-<!-- 1024-phy.zip -->
-gdown 1FNqL69Xu46bW3wzQNt6ndMwiStCR6d23
+echo 'export PATH="$HOME/.local/bin:$PATH"' >> ~/.bashrc && source ~/.bashrc
+claude --version
 
 <!-- download data from R2 -->
 rclone config
@@ -885,3 +884,7 @@ codex resume 019ff1f9-8219-7931-a78c-8625ce2d843e
 tmux new -s claude
   cd /workspace/ProtoMotions
   claude --continue
+
+
+
+  AZq2bY7p@eNVq6@

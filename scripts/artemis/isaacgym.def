@@ -1,0 +1,51 @@
+# Apptainer image: Isaac Gym Preview 4 (Python 3.8, torch cu121) + ProtoMotions deps. Mirrors Dockerfile.isaacgym.
+# ONLY for GPUs up to Ampere/Ada (e.g. the A40 `gpu` partition, if Artemis grants access). It will NOT run
+# GPU PhysX on the brighton RTX PRO 6000 (Blackwell, sm_120): Isaac Gym's libPhysXGpu has no sm_120 kernels.
+#
+# Needs the Isaac Gym tarball (NVIDIA login download) at the repo root as IsaacGym_Preview_4_Package.tar.gz.
+# Build from the ProtoMotions repo root, on a compute node, with the proxy loaded:
+#   apptainer build --fakeroot \
+#     --build-arg HTTPS_PROXY="$HTTPS_PROXY" --build-arg HTTP_PROXY="${HTTP_PROXY:-$HTTPS_PROXY}" \
+#     "$PM_ROOT/images/protomotions_isaacgym_pv4.sif" scripts/artemis/isaacgym.def
+
+Bootstrap: docker
+From: nvidia/cuda:12.1.0-devel-ubuntu20.04
+
+%arguments
+    HTTPS_PROXY=
+    HTTP_PROXY=
+
+%files
+    IsaacGym_Preview_4_Package.tar.gz /opt/isaacgym.tar.gz
+    requirements_isaacgym.txt /opt/protomotions/requirements_isaacgym.txt
+
+%post
+    set -e
+    if [ -n "{{ HTTPS_PROXY }}" ]; then
+        export https_proxy="{{ HTTPS_PROXY }}" HTTPS_PROXY="{{ HTTPS_PROXY }}"
+        export http_proxy="{{ HTTP_PROXY }}" HTTP_PROXY="{{ HTTP_PROXY }}"
+    fi
+    export DEBIAN_FRONTEND=noninteractive
+    apt-get -o APT::Sandbox::User=root update
+    apt-get -o APT::Sandbox::User=root install -y --no-install-recommends \
+        git wget cmake libglu1-mesa-dev libgl1-mesa-dev libosmesa6-dev xvfb patchelf ffmpeg \
+        python3.8 python3.8-dev python3-pip build-essential
+    rm -rf /var/lib/apt/lists/*
+    update-alternatives --install /usr/bin/python python /usr/bin/python3.8 1
+    python -m pip install --upgrade pip
+
+    tar -xzf /opt/isaacgym.tar.gz -C /opt && rm /opt/isaacgym.tar.gz
+    python -m pip install -e /opt/isaacgym/python
+    # torch 2.4.1 is the last release with Python 3.8 wheels.
+    python -m pip install "torch==2.4.1" --index-url https://download.pytorch.org/whl/cu121
+    sed '/^torch/d' /opt/protomotions/requirements_isaacgym.txt > /tmp/req.txt
+    python -m pip uninstall -y onnx || true
+    python -m pip install --no-cache-dir -r /tmp/req.txt
+    python -m pip freeze > /opt/protomotions/pip_freeze.txt
+
+%environment
+    export PYTHONUNBUFFERED=1
+    export LD_LIBRARY_PATH=/usr/lib/x86_64-linux-gnu:${LD_LIBRARY_PATH:-}
+
+%runscript
+    exec python "$@"

@@ -1,0 +1,51 @@
+# Apptainer image: Isaac Lab 2.3.0 (Isaac Sim 5.1, Python 3.11, torch cu128) + ProtoMotions deps.
+# For Artemis partition `brighton` (RTX PRO 6000 Blackwell). Isaac Gym can't run there (no sm_120 PhysX kernels).
+#
+# Build from the ProtoMotions repo root, on a compute node (not the login node), with the proxy loaded:
+#   apptainer build --fakeroot \
+#     --build-arg HTTPS_PROXY="$HTTPS_PROXY" --build-arg HTTP_PROXY="${HTTP_PROXY:-$HTTPS_PROXY}" \
+#     "$PM_SIF" scripts/artemis/isaaclab.def
+# ProtoMotions code is NOT baked in: the repo on Lustre is bind-mounted at run time (scripts/artemis/pm_isaaclab.sh).
+
+Bootstrap: docker
+From: nvcr.io/nvidia/isaac-lab:{{ ISAACLAB_TAG }}
+
+%arguments
+    ISAACLAB_TAG=2.3.0
+    HTTPS_PROXY=
+    HTTP_PROXY=
+
+%files
+    requirements_isaaclab.txt /opt/protomotions/requirements_isaaclab.txt
+
+%post
+    set -e
+    if [ -n "{{ HTTPS_PROXY }}" ]; then
+        export https_proxy="{{ HTTPS_PROXY }}" HTTPS_PROXY="{{ HTTPS_PROXY }}"
+        export http_proxy="{{ HTTP_PROXY }}" HTTP_PROXY="{{ HTTP_PROXY }}"
+    fi
+    export DEBIAN_FRONTEND=noninteractive
+
+    # ffmpeg for videos, cmake as in Dockerfile.isaaclab. Non-fatal: the physics path doesn't need them.
+    ( apt-get -o APT::Sandbox::User=root update \
+      && apt-get -o APT::Sandbox::User=root install -y --no-install-recommends cmake ffmpeg \
+      && rm -rf /var/lib/apt/lists/* ) || echo "WARNING: apt-get failed; continuing without cmake/ffmpeg"
+
+    # Same as Dockerfile.isaaclab: install into Isaac Sim's own Python.
+    /isaac-sim/python.sh -m pip install --no-cache-dir -r /opt/protomotions/requirements_isaaclab.txt
+
+    # Record what we built.
+    /isaac-sim/python.sh -m pip freeze > /opt/protomotions/pip_freeze.txt
+    echo "isaac-lab {{ ISAACLAB_TAG }} built $(date -u +%Y-%m-%dT%H:%M:%SZ)" > /opt/protomotions/BUILD_INFO
+
+%environment
+    export ACCEPT_EULA=Y
+    export PRIVACY_CONSENT=Y
+    export OMNI_KIT_ACCEPT_EULA=YES
+    export PYTHONUNBUFFERED=1
+
+%runscript
+    exec /isaac-sim/python.sh "$@"
+
+%labels
+    Purpose MorphGen physics recorder (ProtoMotions on Isaac Lab), Artemis brighton
