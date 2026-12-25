@@ -2,7 +2,7 @@ cd /workspace && git clone -b feature/hhi https://github.com/hansen1416/ProtoMot
 
 apt update && apt install curl zip -y && curl https://rclone.org/install.sh | bash
 
-curl -fsSL https://claude.ai/install.sh | bash
+curl -fsSL https://claude.ai/install.sh | bash && export PATH="$HOME/.local/bin:$PATH"
 
 echo 'export PATH="$HOME/.local/bin:$PATH"' >> ~/.bashrc && source ~/.bashrc
 claude --version
